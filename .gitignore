@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+# Locally generated self-signed TLS certificate + private key (never commit)
+certs/

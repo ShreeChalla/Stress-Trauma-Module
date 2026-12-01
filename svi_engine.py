@@ -17,6 +17,7 @@ SVI_smooth(t) = lambda * SVI(t) + (1 - lambda) * SVI_smooth(t-1) with lambda = 0
 import math
 import logging
 import re
+import threading
 from typing import Optional, Tuple, Dict, Any
 
 logger = logging.getLogger(__name__)
@@ -34,8 +35,17 @@ CRITICAL_EXPLICIT_MARKERS = [
     r"\bbroke our (gate|door)\b", r"\bkill myself\b", r"\bend my life\b"
 ]
 
+SUICIDAL_IDEATION_LEXICON = [
+    r"\bsuicid", r"\bkill (myself|me)\b", r"\bwant(ed)? to die\b", r"\bend (my|it) (life|all)\b",
+    r"\bend it all\b", r"\bend my life\b", r"\b(don'?t|do not) want to (live|be alive|be here)\b",
+    r"\bno (point|reason) (in )?(living|to live)\b", r"\bcan'?t (go on|take (it|this) anymore)\b",
+    r"\bbetter off (dead|without me)\b", r"\boverdose\b", r"\bhang myself\b", r"\btake my (own )?life\b",
+]
+
 CIVIL_PROTECTION_LEXICONS = [
-    r"\blandlord\b", r"\bwell\b", r"\bdraw water\b", r"\bfield\b",
+    # "well"/"field" alone fire on everyday speech ("I'm doing well"), so require context.
+    r"\blandlord\b", r"\b(the|village|common|public|our) well\b", r"\bdraw water\b",
+    r"\b(our|my|the) (field|land) (was|is) (taken|seized|grabbed)\b",
     r"\bthreatened to burn\b", r"\bfront of the whole street\b", r"\bnot let us\b",
     r"\bthreatened\b", r"\beviction\b", r"\bextortion\b", r"\bblackmail\b", r"\bharassment\b"
 ]
@@ -52,6 +62,7 @@ class TextClassifierPipeline:
         self.suicide_model = None
         self.suicide_tokenizer = None
         self.torch_device = None
+        self._lock = threading.Lock()
         self._init_models()
 
     def _init_models(self):
@@ -122,7 +133,7 @@ class TextClassifierPipeline:
                 inputs = self.suicide_tokenizer(
                     text, return_tensors="pt", truncation=True, max_length=128
                 ).to(self.torch_device)
-                with torch.no_grad():
+                with self._lock, torch.no_grad():
                     logits = self.suicide_model(**inputs).logits
                     probs = torch.softmax(logits, dim=-1).squeeze().cpu().tolist()
                     # Label 1 is typically suicide/risk
@@ -132,17 +143,23 @@ class TextClassifierPipeline:
                         p_suicide = float(probs)
             except Exception as e:
                 logger.error(f"Inference error in suicidal-bert: {e}")
-        else:
-            # Lexicon heuristic fallback for p_suicide
-            suicide_keywords = ["suicide", "kill myself", "want to die", "end my life", "end it all"]
-            if any(k in text_lower for k in suicide_keywords):
-                p_suicide = 0.88
-                flags["critical_marker"] = True
-                flags["primary_trigger"] = "Explicit Suicidal Distress"
+        has_ideation_language = any(re.search(p, text_lower) for p in SUICIDAL_IDEATION_LEXICON)
+        if self.suicide_model is not None:
+            # Corroboration gate: on 3-second ASR fragments the BERT head is brittle
+            # (e.g. "legal aid. I am" -> 0.998). A model-only score may raise risk through
+            # the fusion, but can only force the CRITICAL override with supporting language.
+            if p_suicide > 0.80 and not has_ideation_language:
+                flags["suicide_model_uncorroborated"] = True
+                p_suicide = min(p_suicide, 0.60)
+        if has_ideation_language:
+            p_suicide = max(p_suicide, 0.88)
+            flags["critical_marker"] = True
+            flags["primary_trigger"] = "Explicit Suicidal Distress"
 
         # Panic heuristics
         panic_keywords = ["scared", "help", "hurry", "outside", "they won't let", "broke", "please", "tap once", "hiding"]
-        matches = sum(1 for k in panic_keywords if k in text_lower)
+        # Whole-word matching so "help" does not match "helpline" / "helpful".
+        matches = sum(1 for k in panic_keywords if re.search(r"\b" + re.escape(k) + r"\b", text_lower))
         if matches > 0:
             p_panic = min(0.95, max(p_panic, 0.45 + 0.15 * matches))
 
@@ -151,13 +168,15 @@ class TextClassifierPipeline:
 
 # Global pipeline instance (lazy loaded)
 _TEXT_CLASSIFIER: Optional[TextClassifierPipeline] = None
+_TEXT_CLASSIFIER_LOCK = threading.Lock()
 
 
 def get_text_classifier() -> TextClassifierPipeline:
     global _TEXT_CLASSIFIER
-    if _TEXT_CLASSIFIER is None:
-        _TEXT_CLASSIFIER = TextClassifierPipeline()
-    return _TEXT_CLASSIFIER
+    with _TEXT_CLASSIFIER_LOCK:
+        if _TEXT_CLASSIFIER is None:
+            _TEXT_CLASSIFIER = TextClassifierPipeline()
+        return _TEXT_CLASSIFIER
 
 
 def sigmoid_late_fusion(x: float) -> float:

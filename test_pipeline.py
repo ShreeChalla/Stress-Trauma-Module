@@ -7,9 +7,11 @@ import sys
 import unittest
 
 # Import modules to test
+import numpy as np
+
 import svi_engine
-import call_script
 import audio_features
+from asr_engine import AudioBufferManager
 
 
 class TestSVIPipeline(unittest.TestCase):
@@ -90,38 +92,71 @@ class TestSVIPipeline(unittest.TestCase):
         score_max = audio_features.compute_acoustic_subscore(5.0, 10.0, 0.0, 50.0)
         self.assertAlmostEqual(score_max, 1.0, places=4)
 
-    def test_scripted_payload_contract_schema(self):
-        """Verify each window in SCRIPTED_WINDOWS satisfies the required JSON schema."""
-        required_top_keys = {
-            "window_id",
-            "svi_metrics",
-            "acoustic_telemetry",
-            "nlp_telemetry",
-            "engine_flags",
-            "system_actions",
-        }
-        required_svi_keys = {"score", "category", "primary_trigger"}
-        required_acoustic_keys = {"pitch_f0_mean", "jitter", "shimmer_db", "hnr_db"}
-        required_nlp_keys = {"transcript", "p_suicide", "p_panic"}
-        required_flag_keys = {"bpab", "asd_nse", "slp_akg", "nc_acsm"}
-        required_action_keys = {
-            "supervisor_barge_in",
-            "atss_timer_active",
-            "atss_seconds_remaining",
-            "witness_protection_prefilled",
-            "police_112_dispatch_ready",
-        }
+    def test_audio_buffer_windows_with_overlap(self):
+        """3 s windows (48k samples) slide by 2.5 s, keeping 0.5 s of context."""
+        buf = AudioBufferManager(sr=16000, window_sec=3.0, overlap_sec=0.5)
+        buf.append((np.arange(16000 * 6) % 1000).astype(np.float32) / 1000.0)
+        w1 = buf.pop_window()
+        w2 = buf.pop_window()
+        self.assertEqual(len(w1), 48000)
+        self.assertEqual(len(w2), 48000)
+        np.testing.assert_array_equal(w1[40000:], w2[:8000])
+        self.assertFalse(buf.has_window())
 
-        self.assertGreater(len(call_script.SCRIPTED_WINDOWS), 0)
+    def test_lexicon_no_false_positives_on_everyday_speech(self):
+        """'well' / 'helpline' in ordinary speech must not trigger rights or panic flags."""
+        clf = svi_engine.TextClassifierPipeline.__new__(svi_engine.TextClassifierPipeline)
+        clf.suicide_model = None
+        clf.suicide_tokenizer = None
+        p_s, p_p, flags = clf.analyze_text("I'm doing well, I called the helpline to ask a question.")
+        self.assertFalse(flags["civil_rights_violation"])
+        self.assertFalse(flags["critical_marker"])
+        self.assertLess(p_p, 0.5)
 
-        for w in call_script.SCRIPTED_WINDOWS:
-            self.assertTrue(required_top_keys.issubset(w.keys()), f"Missing top keys in window {w}")
-            self.assertTrue(required_svi_keys.issubset(w["svi_metrics"].keys()))
-            self.assertTrue(required_acoustic_keys.issubset(w["acoustic_telemetry"].keys()))
-            self.assertTrue(required_nlp_keys.issubset(w["nlp_telemetry"].keys()))
-            self.assertTrue(required_flag_keys.issubset(w["engine_flags"].keys()))
-            self.assertTrue(required_action_keys.issubset(w["system_actions"].keys()))
-            self.assertIn(w["svi_metrics"]["category"], ["LOW_RISK", "MODERATE_RISK", "HIGH_RISK", "CRITICAL_RISK"])
+        _, p_p2, flags2 = clf.analyze_text("The landlord will not let us draw water from the village well.")
+        self.assertTrue(flags2["civil_rights_violation"])
+        self.assertGreaterEqual(p_p2, 0.65)
+
+    def test_suicide_model_needs_corroborating_language(self):
+        """A model-only P(suicide) spike on an ASR fragment must not force CRITICAL."""
+        class FakeTok:
+            def __call__(self, *a, **k):
+                import torch
+                class B(dict):
+                    def to(self, d): return self
+                return B(input_ids=torch.zeros((1, 3), dtype=torch.long))
+        class FakeModel:
+            def __call__(self, **k):
+                import torch
+                class O: logits = torch.tensor([[-4.0, 4.0]])  # p_suicide ~ 0.9997
+                return O()
+        clf = svi_engine.TextClassifierPipeline.__new__(svi_engine.TextClassifierPipeline)
+        clf.suicide_model, clf.suicide_tokenizer, clf.torch_device = FakeModel(), FakeTok(), "cpu"
+        import threading; clf._lock = threading.Lock()
+
+        p_s, _, flags = clf.analyze_text("legal aid. I am")
+        self.assertLessEqual(p_s, 0.60)
+        self.assertFalse(flags["critical_marker"])
+        self.assertTrue(flags.get("suicide_model_uncorroborated"))
+
+        p_s2, _, flags2 = clf.analyze_text("I just want to end my life tonight")
+        self.assertGreater(p_s2, 0.80)
+        self.assertTrue(flags2["critical_marker"])
+
+    def test_overlap_dedupe(self):
+        from live_session import dedupe_overlap
+        self.assertEqual(dedupe_overlap("I wanted to ask.", "to ask about legal aid."), "about legal aid.")
+        self.assertEqual(dedupe_overlap("", "hello there"), "hello there")
+        self.assertEqual(dedupe_overlap("one two", "three four"), "three four")
+
+    def test_pitch_reported_in_hertz(self):
+        """A 220 Hz tone must report pitch_f0_mean near 220 Hz (not semitones)."""
+        sr = 16000
+        t = np.arange(sr * 2) / sr
+        tone = (0.4 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+        feats = audio_features.extract_features_array(tone, sr)
+        self.assertGreater(feats["pitch_f0_mean"], 190)
+        self.assertLess(feats["pitch_f0_mean"], 250)
 
 
 if __name__ == "__main__":

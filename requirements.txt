@@ -1,12 +1,11 @@
-# PyTorch with CUDA 12.1 bindings:
-# For pip: pip install torch>=2.2.0 torchaudio>=2.2.0 --index-url https://download.pytorch.org/whl/cu121
+# PyTorch (CPU works out of the box; for an NVIDIA GPU install the CUDA build):
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
 torch>=2.2.0
 torchaudio>=2.2.0
 
-# ASR & Denoising
+# ASR (faster-whisper bundles PyAV/FFmpeg, used to decode mp3/m4a/webm uploads)
 faster-whisper>=1.0.0
 ctranslate2
-pyaudio>=0.2.14
 
 # Paralinguistics & Feature Extraction
 opensmile>=2.5.0
@@ -19,9 +18,16 @@ soundfile>=0.12.1
 # Transformers & Scoring
 transformers>=4.38.0
 xgboost>=2.0.0
+scikit-learn>=1.4.0
+joblib>=1.3.0
 
-# API & WebSockets
+# API, WebSockets & live phone link (HTTPS certificate generation)
 fastapi>=0.110.0
-uvicorn>=0.28.0
+uvicorn[standard]>=0.28.0
 websockets>=12.0
 python-multipart>=0.0.9
+cryptography>=42.0.0
+
+# Tests
+pytest>=8.0.0
+httpx>=0.27.0

@@ -19,9 +19,11 @@
 | [`asr_engine.py`](file:///c:/miniProj/RTSAM/asr_engine.py) | Real-time ASR via faster-whisper (CUDA/CPU), audio buffer manager |
 | [`audio_features.py`](file:///c:/miniProj/RTSAM/audio_features.py) | Acoustic biomarker extraction via openSMILE eGeMAPSv02 |
 | [`audit_log.py`](file:///c:/miniProj/RTSAM/audit_log.py) | SHA-256 hash-chained, append-only audit ledger |
-| [`call_script.py`](file:///c:/miniProj/RTSAM/call_script.py) | 8 pre-recorded edge-case windows for scripted demo mode |
+| `live_session.py` | Live call hub: phone audio in → 3 s windows → pipeline (worker thread) → dashboard broadcast |
+| `run_server.py` | Launcher: HTTP :8000 (dashboard) + HTTPS :8443 (phone, self-signed cert) in one process |
+| `static/phone.html`, `static/mic-streamer.js`, `static/pcm-worklet.js` | Phone page: consent, mic capture, 16 kHz PCM16 streaming |
 | [`dashboard.html`](file:///c:/miniProj/RTSAM/dashboard.html) | React + Tailwind counselor dashboard (single-file SPA) |
-| [`demo_client.py`](file:///c:/miniProj/RTSAM/demo_client.py) | Python CLI WebSocket client for terminal demos |
+| [`demo_client.py`](file:///c:/miniProj/RTSAM/demo_client.py) | Phone simulator: streams an audio file to `/ws/phone-audio` and prints dashboard telemetry |
 | [`test_api.py`](file:///c:/miniProj/RTSAM/test_api.py) | API endpoint tests |
 | [`test_pipeline.py`](file:///c:/miniProj/RTSAM/test_pipeline.py) | SVI math, overrides, acoustic normalization tests |
 
@@ -31,14 +33,9 @@
 
 ### 1️⃣ Client Connection
 
-**Two clients** can connect to the system:
-- **Dashboard** ([`dashboard.html`](file:///c:/miniProj/RTSAM/dashboard.html)) — React SPA served at `GET /dashboard`, connects via WebSocket
-- **Demo Client** ([`demo_client.py`](file:///c:/miniProj/RTSAM/demo_client.py)) — Python CLI using `websockets` library
-
-Both connect to:
-```
-ws://localhost:8000/ws/live-call?mode=scripted&consent=true&call_id=live-call-01
-```
+**Two sides** connect for each call (`call_id`):
+- **Phone (audio source)** — opens `https://<PC-LAN-IP>:8443/phone` (QR code on the dashboard) and streams 16 kHz PCM16 to `wss://…/ws/phone-audio?call_id=live-call-01&consent=true`. `demo_client.py` simulates a phone from an audio file.
+- **Dashboard (counselor)** — `GET /dashboard`, subscribes to `ws://…/ws/live-call?call_id=live-call-01&consent=true` and receives one telemetry payload per 3 s window.
 
 ---
 
@@ -58,16 +55,13 @@ When consent is denied, the server sends a single JSON response with `"status": 
 
 ---
 
-### 3️⃣ Mode Selection
+### 3️⃣ Audio Source (live only)
 
-| Mode | Description |
-|------|-------------|
-| `"scripted"` | Loops through 8 pre-recorded edge-case windows from [`call_script.py`](file:///c:/miniProj/RTSAM/call_script.py), emitting one every 3 seconds |
-| `"real"` | Production GPU pipeline — ingests live 16kHz audio chunks from the client |
+The scripted demo mode has been **removed**. All telemetry now comes from live audio streamed by the phone (or the counselor PC's microphone, or `demo_client.py`).
 
 ---
 
-### 4️⃣ Real-Time GPU Processing Pipeline (`mode=real`)
+### 4️⃣ Real-Time Processing Pipeline (per 3 s window)
 
 When a live audio chunk arrives, **three parallel engines** process it:
 
@@ -196,17 +190,6 @@ Dispatch endpoints require:
 
 ---
 
-## Scripted Demo Flow (8 Windows)
+## Test Scenarios (live audio)
 
-The scripted mode cycles through these edge cases from [`call_script.py`](file:///c:/miniProj/RTSAM/call_script.py):
-
-| # | SVI | Category | Scenario |
-|---|-----|----------|----------|
-| 1 | 12 | LOW | Baseline intake, DPDP recorded |
-| 2 | 24 | LOW | Hesitant initial report |
-| 3 | 42 | MODERATE | Public harassment & humiliation |
-| 4 | 62 | HIGH | Severe coercion & basic rights deprivation |
-| 5 | 76 | HIGH | Stealth whispering, someone outside |
-| 6 | 88 | **CRITICAL** | Active mob attack, broken gate |
-| 7 | 92 | **CRITICAL** | Cognitive freeze, DTMF tap only |
-| 8 | 64 | HIGH | De-escalation, threat passing |
+Use `python demo_client.py <recording>` to replay calm, distress, or crisis recordings through the live path; the risk band is computed from the real audio and transcript, not from a script.

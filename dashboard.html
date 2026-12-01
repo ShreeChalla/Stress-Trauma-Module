@@ -7,10 +7,14 @@
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- React & ReactDOM -->
-  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
-  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
   <!-- Babel Standalone for JSX -->
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
+  <!-- QR code for pairing the phone -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <!-- Shared microphone streamer (local mic fallback) -->
+  <script src="/static/mic-streamer.js"></script>
   <!-- Google Fonts -->
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
@@ -24,19 +28,27 @@
   <script type="text/babel">
     const { useState, useEffect, useRef } = React;
 
+    // Same-origin API so the dashboard works from any host/port (localhost, LAN IP, HTTPS).
+    const API = window.location.origin;
+    const WS_BASE = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host;
+    const CALL_ID = new URLSearchParams(window.location.search).get("call_id") || "live-call-01";
+
+    // Thresholds mirror svi_engine.get_category (81 / 51 / 26).
     function bandFor(svi) {
-      if (svi >= 76) return { name: "Critical", text: "text-red-400", bg: "bg-red-500", border: "border-red-500", ring: "ring-red-500/40", stroke: "#ef4444" };
+      if (svi >= 81) return { name: "Critical", text: "text-red-400", bg: "bg-red-500", border: "border-red-500", ring: "ring-red-500/40", stroke: "#ef4444" };
       if (svi >= 51) return { name: "High", text: "text-orange-400", bg: "bg-orange-500", border: "border-orange-500", ring: "ring-orange-500/40", stroke: "#f97316" };
       if (svi >= 26) return { name: "Moderate", text: "text-amber-400", bg: "bg-amber-500", border: "border-amber-500", ring: "ring-amber-500/40", stroke: "#f59e0b" };
       return { name: "Low", text: "text-emerald-400", bg: "bg-emerald-500", border: "border-emerald-500", ring: "ring-emerald-500/40", stroke: "#10b981" };
     }
 
-    function useElapsed() {
+    function useElapsed(startedAt) {
       const [seconds, setSeconds] = useState(0);
       useEffect(() => {
-        const id = setInterval(() => setSeconds((s) => s + 1), 1000);
+        const tick = () => setSeconds(startedAt ? Math.max(0, Math.floor(Date.now() / 1000 - startedAt)) : 0);
+        tick();
+        const id = setInterval(tick, 1000);
         return () => clearInterval(id);
-      }, []);
+      }, [startedAt]);
       const m = String(Math.floor(seconds / 60)).padStart(2, "0");
       const s = String(seconds % 60).padStart(2, "0");
       return `${m}:${s}`;
@@ -71,8 +83,8 @@
           <div className="mt-3 grid grid-cols-4 gap-1 w-full max-w-[180px] text-[9px] text-slate-500 font-mono">
             <div className="text-center border-t-2 border-emerald-500 pt-1">0–25</div>
             <div className="text-center border-t-2 border-amber-500 pt-1">26–50</div>
-            <div className="text-center border-t-2 border-orange-500 pt-1">51–75</div>
-            <div className="text-center border-t-2 border-red-500 pt-1">76–100</div>
+            <div className="text-center border-t-2 border-orange-500 pt-1">51–80</div>
+            <div className="text-center border-t-2 border-red-500 pt-1">81–100</div>
           </div>
         </div>
       );
@@ -99,15 +111,21 @@
       );
     }
 
+    function fmtClock(ts) {
+      if (!ts) return "--:--:--";
+      const d = new Date(typeof ts === "number" ? ts * 1000 : ts);
+      return isNaN(d) ? "--:--:--" : d.toLocaleTimeString([], { hour12: false });
+    }
+
     function TranscriptLine({ line, isNew }) {
-      const isCounselor = line.speaker === "counselor";
       const isUpload = line.isUpload;
       return (
         <div className={`px-3 py-2.5 border-b border-slate-800/60 ${isUpload ? "bg-cyan-950/30 border-l-2 border-l-cyan-400" : (isNew ? "bg-slate-800/40" : "")}`}>
           <div className="flex items-center gap-2 mb-1">
-            <span className={`text-[11px] font-semibold ${isCounselor ? "text-cyan-400" : (isUpload ? "text-cyan-300" : "text-amber-400")}`}>
-              {isUpload ? "Uploaded Audio (Whisper ASR)" : (isCounselor ? "Counselor" : "Caller")}
+            <span className={`text-[11px] font-semibold ${isUpload ? "text-cyan-300" : "text-amber-400"}`}>
+              {isUpload ? "Uploaded Audio (Whisper ASR)" : "Caller · live phone audio"}
             </span>
+            <span className="text-[10px] font-mono text-slate-500">{fmtClock(line.ts)} · SVI {line.svi}</span>
             {line.flag && (
               <span className="text-[10px] font-mono px-1.5 py-0.5 bg-red-500/10 text-red-400 border border-red-500/30 rounded">
                 {line.flag}
@@ -235,13 +253,15 @@
           const formData = new FormData();
           formData.append("file", selectedFile);
 
-          const res = await fetch("http://127.0.0.1:8000/calls/live-call-01/analyze-audio", {
+          const res = await fetch(`${API}/calls/${CALL_ID}/analyze-audio`, {
             method: "POST",
             body: formData,
           });
 
           if (!res.ok) {
-            throw new Error(`Server returned error ${res.status}`);
+            let detail = "";
+            try { detail = (await res.json()).detail || ""; } catch (_) {}
+            throw new Error(`Server returned error ${res.status}${detail ? " — " + detail : ""}`);
           }
 
           const result = await res.json();
@@ -263,13 +283,13 @@
               <span className="text-cyan-400 text-sm">🎙️</span>
               <span className="text-xs font-bold text-slate-200">Upload Call Audio / Evidence File</span>
             </div>
-            <span className="text-[10px] text-slate-500 font-mono">WAV, MP3, OGG, FLAC</span>
+            <span className="text-[10px] text-slate-500 font-mono">WAV, MP3, M4A, OGG, FLAC, WEBM</span>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3 items-center">
             <input
               type="file"
-              accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a"
+              accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.webm,.aac,.opus"
               ref={fileInputRef}
               onChange={handleFileChange}
               className="hidden"
@@ -323,19 +343,22 @@
       );
     }
 
-    function AuditHistory({ entries }) {
+    function AuditHistory({ entries, chainValid }) {
       return (
         <div className="border border-slate-800 bg-slate-900/40 rounded overflow-hidden">
           <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 bg-slate-900">
             <span className="text-xs font-semibold text-slate-300">Cryptographic Audit Ledger (Bharatiya Sakshya Adhiniyam, 2023)</span>
-            <span className="text-[11px] font-mono text-emerald-400">Chain: Valid ✓</span>
+            <span className={`text-[11px] font-mono ${chainValid ? "text-emerald-400" : "text-red-400"}`}>
+              Chain: {chainValid ? "Valid ✓" : "TAMPERED ✗"}
+            </span>
           </div>
           <div className="divide-y divide-slate-800/60 max-h-[500px] overflow-y-auto">
+            {entries.length === 0 && <div className="px-4 py-6 text-xs text-slate-500 text-center">No ledger entries yet.</div>}
             {entries.map((e, i) => (
               <div key={i} className="flex items-start gap-4 px-4 py-3 text-xs">
-                <span className="font-mono text-slate-500 w-16 shrink-0">{e.timestamp ? e.timestamp.split('T')[1]?.slice(0,8) : "00:00"}</span>
+                <span className="font-mono text-slate-500 w-16 shrink-0">{fmtClock(e.timestamp)}</span>
                 <span className={`w-20 shrink-0 font-semibold ${
-                  e.actor === "Supervisor" ? "text-cyan-400" : e.actor === "AI" ? "text-amber-400" : "text-slate-400"
+                  e.actor === "Supervisor" ? "text-cyan-400" : e.actor === "AI" ? "text-amber-400" : e.actor === "Device" ? "text-emerald-400" : e.actor === "Compliance" ? "text-fuchsia-400" : "text-slate-400"
                 }`}>
                   {e.actor}
                 </span>
@@ -343,6 +366,102 @@
                 <span className="font-mono text-[10px] text-slate-500 shrink-0">#{e.prev_hash ? e.prev_hash.slice(0,8) : "genesis"}</span>
               </div>
             ))}
+          </div>
+        </div>
+      );
+    }
+
+    // --- Phone pairing / live audio source panel ---
+    function QRCodeBox({ text }) {
+      const ref = useRef(null);
+      useEffect(() => {
+        if (!ref.current) return;
+        ref.current.innerHTML = "";
+        if (text && window.QRCode) {
+          new window.QRCode(ref.current, { text, width: 148, height: 148, colorDark: "#020617", colorLight: "#ffffff", correctLevel: window.QRCode.CorrectLevel.M });
+        }
+      }, [text]);
+      return <div ref={ref} className="bg-white p-2 rounded w-[164px] h-[164px] flex items-center justify-center text-[10px] text-slate-500">{!window.QRCode && "QR unavailable"}</div>;
+    }
+
+    function PhoneLinkPanel({ session, level, connected }) {
+      const [info, setInfo] = useState(null);
+      const [selected, setSelected] = useState(0);
+      const [localMic, setLocalMic] = useState(null);
+      const [localStatus, setLocalStatus] = useState("stopped");
+      const [localErr, setLocalErr] = useState(null);
+
+      useEffect(() => {
+        fetch(`${API}/api/connect-info?call_id=${encodeURIComponent(CALL_ID)}`)
+          .then((r) => r.json()).then(setInfo).catch(() => setInfo({ phone_urls: [] }));
+      }, []);
+
+      const urls = (info && info.phone_urls) || [];
+      const url = urls[selected] || "";
+      const phoneOn = session && session.phone_connected;
+      const pct = Math.min(100, Math.round(Math.sqrt(level || 0) * 250));
+
+      const toggleLocalMic = async () => {
+        setLocalErr(null);
+        if (localMic) { localMic.stop(); setLocalMic(null); return; }
+        const s = new MicStreamer({ callId: CALL_ID, deviceLabel: "Counselor PC microphone", onStatus: setLocalStatus });
+        try { await s.start(); setLocalMic(s); }
+        catch (e) { s.stop(); setLocalErr(e.name === "NotAllowedError" ? "Microphone permission denied." : (e.message || String(e))); }
+      };
+      useEffect(() => () => { if (localMic) localMic.stop(); }, [localMic]);
+
+      return (
+        <div className="border border-emerald-500/30 bg-slate-900/60 p-4 rounded-lg">
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <span className="text-sm">📱</span>
+              <span className="text-xs font-bold text-slate-200">Live Audio Source — Connect Phone</span>
+            </div>
+            <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${connected ? "text-emerald-400 border-emerald-500/40" : "text-red-400 border-red-500/40"}`}>
+              {connected ? "SERVER LINK OK" : "SERVER OFFLINE"}
+            </span>
+          </div>
+          <div className="flex flex-col md:flex-row gap-4 items-start">
+            <QRCodeBox text={url} />
+            <div className="flex-1 min-w-0 space-y-2.5 text-xs">
+              <div className="text-slate-400">
+                1. Put the phone on the <b className="text-slate-200">same Wi-Fi</b> as this computer.<br />
+                2. Scan the QR code (or open the link) on the phone.<br />
+                3. Accept the certificate warning once (<i>Advanced → Proceed</i>), tick consent, tap <b className="text-slate-200">Start live audio</b>.
+              </div>
+              {urls.length > 1 && (
+                <select value={selected} onChange={(e) => setSelected(Number(e.target.value))}
+                        className="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-[11px] font-mono text-slate-200 max-w-full">
+                  {urls.map((u, i) => <option key={u} value={i}>{u}</option>)}
+                </select>
+              )}
+              <div className="font-mono text-[11px] text-cyan-300 break-all bg-slate-950/60 border border-slate-800 rounded px-2 py-1.5">
+                {url || (info ? "No LAN address detected — connect this PC to Wi-Fi" : "Loading…")}
+              </div>
+              <div className="flex items-center gap-2">
+                <span className={`w-2.5 h-2.5 rounded-full ${phoneOn ? "bg-emerald-400 animate-pulse" : "bg-slate-600"}`}></span>
+                <span className={`font-semibold ${phoneOn ? "text-emerald-300" : "text-slate-400"}`}>
+                  {phoneOn ? `Streaming from ${session.phone_info?.device || "device"}` : "Waiting for phone to connect…"}
+                </span>
+                {session && <span className="text-[10px] font-mono text-slate-500 ml-auto">
+                  {session.windows_processed || 0} windows{session.windows_dropped ? ` · ${session.windows_dropped} dropped` : ""}
+                </span>}
+              </div>
+              <div className="h-1.5 bg-slate-800 rounded overflow-hidden">
+                <div className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400" style={{ width: `${phoneOn ? pct : 0}%`, transition: "width 150ms linear" }} />
+              </div>
+              {session && !session.models_ready && (
+                <div className="text-[11px] text-amber-300">⏳ AI models are loading on the server (first start downloads Whisper)…</div>
+              )}
+              <div className="flex items-center gap-2 pt-1">
+                <button onClick={toggleLocalMic}
+                        className={`px-3 py-1.5 rounded text-[11px] font-semibold border ${localMic ? "bg-red-600/80 border-red-500 text-white" : "bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"}`}>
+                  {localMic ? "■ Stop this PC's microphone" : "🎤 No phone? Use this PC's microphone"}
+                </button>
+                {localMic && <span className="text-[10px] text-slate-400 font-mono">{localStatus}</span>}
+                {localErr && <span className="text-[10px] text-red-400">{localErr}</span>}
+              </div>
+            </div>
           </div>
         </div>
       );
@@ -357,71 +476,115 @@
       { id: "history", label: "Audit Ledger", icon: "🔒" },
     ];
 
+    function lineFlag(flags, category) {
+      if (flags.slp_akg && flags.slp_akg !== "None") return flags.slp_akg;
+      if (category === "CRITICAL_RISK") return "CRITICAL";
+      if ((flags.asd_nse || "").includes("High")) return "acoustic-semantic dissonance";
+      return null;
+    }
+
     function App() {
       const [activeTab, setActiveTab] = useState("overview");
       const [lines, setLines] = useState([]);
       const [auditEntries, setAuditEntries] = useState([]);
+      const [chainValid, setChainValid] = useState(true);
+      const [session, setSession] = useState(null);
+      const [connected, setConnected] = useState(false);
+      const [level, setLevel] = useState(0);
+      const [health, setHealth] = useState(null);
+      const [consentNotice, setConsentNotice] = useState(null);
       const [current, setCurrent] = useState({
-        svi: 14,
-        jitter: 0.012,
-        shimmer: 0.45,
-        hnr: 21.0,
-        f0: 172.0,
-        primary_trigger: "Baseline Intake",
-        category: "LOW_RISK"
+        svi: 10, jitter: 0, shimmer: 0, hnr: 0, f0: 0, wpm: 0, p_suicide: 0, p_panic: 0,
+        primary_trigger: "Awaiting live audio", category: "LOW_RISK", flags: {}, windowId: null,
       });
       const [isDispatched, setIsDispatched] = useState(false);
-      const elapsed = useElapsed();
+      const elapsed = useElapsed(session && session.phone_connected ? session.started_at : null);
       const scrollRef = useRef(null);
 
-      // Fetch audit log
       const fetchAudit = () => {
-        fetch("http://127.0.0.1:8000/calls/live-call-01/audit")
-          .then(res => res.json())
-          .then(data => {
+        fetch(`${API}/calls/${CALL_ID}/audit`)
+          .then((res) => res.json())
+          .then((data) => {
             if (data.entries) setAuditEntries(data.entries);
+            setChainValid(data.chain_valid !== false);
           })
           .catch(() => {});
       };
 
+      const applyTelemetry = (data, isUpload, filename) => {
+        const ac = data.acoustic_telemetry || {};
+        const nlp = data.nlp_telemetry || {};
+        const flags = data.engine_flags || {};
+        const sm = data.svi_metrics || {};
+        const score = typeof sm.score === "number" ? sm.score : 10;
+        setCurrent({
+          svi: score,
+          jitter: ac.jitter ?? 0,
+          shimmer: ac.shimmer_db ?? 0,
+          hnr: ac.hnr_db ?? 0,
+          f0: ac.pitch_f0_mean ?? 0,
+          wpm: ac.speech_rate_wpm ?? 0,
+          p_suicide: nlp.p_suicide ?? 0,
+          p_panic: nlp.p_panic ?? 0,
+          primary_trigger: sm.primary_trigger || "Monitoring",
+          category: sm.category || "LOW_RISK",
+          flags,
+          windowId: data.window_id,
+        });
+        if (sm.category !== "CRITICAL_RISK") setIsDispatched(false);
+        if (nlp.transcript) {
+          setLines((prev) => [
+            ...prev,
+            {
+              text: isUpload ? `[${filename}] ${nlp.transcript}` : nlp.transcript,
+              isUpload,
+              ts: data.timestamp,
+              svi: score,
+              flag: lineFlag(flags, sm.category),
+            },
+          ].slice(-200));
+        }
+      };
+
+      // Live telemetry websocket with auto-reconnect.
       useEffect(() => {
-        const ws = new WebSocket("ws://127.0.0.1:8000/ws/live-call?mode=scripted&consent=true");
-
-        ws.onmessage = (event) => {
-          const data = JSON.parse(event.data);
-          const sviVal = data.svi_metrics?.score || 10;
-          const ac = data.acoustic_telemetry || {};
-          const nlp = data.nlp_telemetry || {};
-          const flags = data.engine_flags || {};
-
-          setCurrent({
-            svi: sviVal,
-            jitter: ac.jitter || 0.01,
-            shimmer: ac.shimmer_db || 0.5,
-            hnr: ac.hnr_db || 20.0,
-            f0: ac.pitch_f0_mean || 170.0,
-            primary_trigger: data.svi_metrics?.primary_trigger || "Monitoring",
-            category: data.svi_metrics?.category || "LOW_RISK"
-          });
-
-          if (nlp.transcript) {
-            setLines((prev) => [
-              ...prev,
-              {
-                speaker: prev.length % 2 === 0 ? "counselor" : "caller",
-                text: nlp.transcript,
-                flag: flags.slp_akg !== "None" ? flags.slp_akg : (flags.asd_nse.includes("High") ? "acoustic threat" : null)
-              }
-            ].slice(-12));
-          }
+        let ws, retry = 0, closed = false, timer;
+        const connect = () => {
+          ws = new WebSocket(`${WS_BASE}/ws/live-call?call_id=${encodeURIComponent(CALL_ID)}&consent=true`);
+          ws.onopen = () => { retry = 0; setConnected(true); };
+          ws.onmessage = (event) => {
+            let data;
+            try { data = JSON.parse(event.data); } catch (_) { return; }
+            if (data.type === "session") { setSession(data); fetchAudit(); return; }
+            if (data.type === "level") { setLevel(data.rms); return; }
+            if (data.type === "dispatch") { setIsDispatched(true); fetchAudit(); return; }
+            if (data.type === "consent_withheld") { setConsentNotice(data.message); fetchAudit(); return; }
+            if (data.type === "error") { console.warn(data.message); return; }
+            if (data.svi_metrics) {
+              applyTelemetry(data, data.source === "upload", "uploaded file");
+              setSession((s) => s ? { ...s, windows_processed: typeof data.window_id === "number" ? data.window_id : s.windows_processed } : s);
+            }
+          };
+          ws.onclose = () => {
+            setConnected(false);
+            if (closed) return;
+            retry = Math.min(retry + 1, 6);
+            timer = setTimeout(connect, 600 * retry);
+          };
         };
+        connect();
 
+        fetch(`${API}/health`).then((r) => r.json()).then(setHealth).catch(() => {});
         fetchAudit();
-        const auditInterval = setInterval(fetchAudit, 3000);
+        const auditInterval = setInterval(fetchAudit, 4000);
+        const healthInterval = setInterval(() => fetch(`${API}/health`).then((r) => r.json()).then(setHealth).catch(() => {}), 10000);
 
         return () => {
-          ws.close();
+          closed = true;
+          clearTimeout(timer);
+          ws && ws.close();
           clearInterval(auditInterval);
+          clearInterval(healthInterval);
         };
       }, []);
 
@@ -431,73 +594,50 @@
 
       const band = bandFor(current.svi);
 
-      // Handle successful uploaded audio analysis
-      const handleAudioAnalyzeComplete = (data, filename) => {
-        const sviVal = data.svi_metrics?.score || data.svi || 20;
-        const ac = data.acoustic_telemetry || data.features || {};
-        const nlp = data.nlp_telemetry || {};
-        const flags = data.engine_flags || {};
-
-        setCurrent({
-          svi: sviVal,
-          jitter: ac.jitter || 0.01,
-          shimmer: ac.shimmer_db || 0.5,
-          hnr: ac.hnr_db || 18.0,
-          f0: ac.pitch_f0_mean || 170.0,
-          primary_trigger: data.svi_metrics?.primary_trigger || "Uploaded Audio Clip",
-          category: data.category || "LOW_RISK"
-        });
-
-        if (nlp.transcript) {
-          setLines((prev) => [
-            ...prev,
-            {
-              speaker: "caller",
-              text: `${nlp.transcript}`,
-              isUpload: true,
-              flag: flags.slp_akg !== "None" ? flags.slp_akg : (data.category === "CRITICAL_RISK" ? "CRITICAL CLIP" : null)
-            }
-          ]);
-        }
-
-        fetchAudit();
-      };
+      // Uploaded clips arrive both from the HTTP response and the websocket broadcast;
+      // the websocket copy is the one rendered, so the response only refreshes the ledger.
+      const handleAudioAnalyzeComplete = () => fetchAudit();
 
       const handleDispatch = async () => {
         try {
-          const res = await fetch("http://127.0.0.1:8000/calls/live-call-01/dispatch/police", {
+          const res = await fetch(`${API}/calls/${CALL_ID}/dispatch/police`, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-Supervisor-Token": "demo-supervisor-token"
-            },
-            body: JSON.stringify({ coordinates: "12.9716° N, 77.5946° E" })
+            headers: { "Content-Type": "application/json", "X-Supervisor-Token": "demo-supervisor-token" },
+            body: JSON.stringify({ coordinates: "12.9716° N, 77.5946° E" }),
           });
           if (res.ok) {
             setIsDispatched(true);
-            alert("Police 112 Dispatch Successfully Ratified by Supervisor!");
+            fetchAudit();
+          } else {
+            let detail = "";
+            try { detail = (await res.json()).detail; } catch (_) {}
+            alert(`Dispatch rejected (${res.status}): ${detail || "unknown error"}`);
           }
         } catch (e) {
           alert("Dispatch request error: " + e);
         }
       };
 
+      const deviceLabel = health
+        ? (health.cuda_available ? "⚡ CUDA GPU" : "🖥️ CPU inference") + (health.whisper_model ? ` · whisper-${health.whisper_model}` : "")
+        : "…";
+
       return (
         <div className="min-h-screen bg-slate-950 text-slate-100 font-sans flex flex-col">
           {/* Top bar */}
-          <div className="flex items-center justify-between px-6 py-3.5 border-b border-slate-800 bg-slate-900/80 backdrop-blur">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5 border-b border-slate-800 bg-slate-900/80 backdrop-blur">
             <div className="flex items-center gap-3">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping"></span>
+              <span className={`w-2.5 h-2.5 rounded-full ${session && session.phone_connected ? "bg-emerald-400 animate-ping" : "bg-slate-600"}`}></span>
               <span className="text-sm font-bold text-cyan-400 tracking-tight">RTSAM Live Counselor Triage</span>
-              <span className="text-xs text-slate-500 font-mono bg-slate-800 px-2 py-0.5 rounded">Call #RTSAM-2291</span>
-              <span className="text-xs text-slate-400 font-mono">{elapsed} elapsed</span>
+              <span className="text-xs text-slate-500 font-mono bg-slate-800 px-2 py-0.5 rounded">Call {CALL_ID}</span>
+              <span className="text-xs text-slate-400 font-mono">{elapsed} live</span>
             </div>
-            <div className="flex items-center gap-5 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-5 text-xs text-slate-400">
               <div className="flex items-center gap-1.5 text-emerald-400">
                 <span>🔒</span> RAM Isolation Active
               </div>
-              <div className="flex items-center gap-1.5 text-cyan-400">
-                <span>⚡</span> CUDA GPU Acceleration (RTX 4050)
+              <div className={`flex items-center gap-1.5 ${health && health.models_ready ? "text-cyan-400" : "text-amber-400"}`}>
+                {deviceLabel}{health && !health.models_ready ? " (loading)" : ""}
               </div>
               <div className={`px-2.5 py-0.5 border ${band.border} ${band.text} font-bold rounded bg-slate-900`}>
                 {band.name.toUpperCase()} RISK
@@ -506,14 +646,14 @@
           </div>
 
           {/* Tab Navigation */}
-          <div className="flex items-center gap-1 px-6 pt-2 border-b border-slate-800 bg-slate-900/40">
+          <div className="flex items-center gap-1 px-6 pt-2 border-b border-slate-800 bg-slate-900/40 overflow-x-auto">
             {TABS.map((t) => {
               const active = activeTab === t.id;
               return (
                 <button
                   key={t.id}
                   onClick={() => setActiveTab(t.id)}
-                  className={`flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 -mb-px transition-all ${
+                  className={`flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 -mb-px transition-all whitespace-nowrap ${
                     active ? "border-cyan-500 text-cyan-400 bg-slate-900/60" : "border-transparent text-slate-400 hover:text-slate-200"
                   }`}
                 >
@@ -526,11 +666,14 @@
 
           {/* Tab Content */}
           <div className="p-6 flex-1 flex flex-col gap-6">
-
-            {/* Always visible Quick Audio Upload Banner in Overview */}
-            {activeTab === "overview" && (
-              <AudioUploadBlock onAnalyzeComplete={handleAudioAnalyzeComplete} />
+            {consentNotice && (
+              <div className="border border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200 text-xs rounded p-3 flex justify-between items-center">
+                <span>🔐 DPDP Act 2023: caller withheld AI consent — {consentNotice} Route to unassisted human queue.</span>
+                <button onClick={() => setConsentNotice(null)} className="text-fuchsia-300 ml-3">✕</button>
+              </div>
             )}
+
+            {activeTab === "overview" && <PhoneLinkPanel session={session} level={level} connected={connected} />}
 
             {activeTab === "overview" && (
               <div className="grid grid-cols-1 lg:grid-cols-[1.1fr_1fr_1fr] gap-6 flex-1">
@@ -538,11 +681,13 @@
                 <div className="border border-slate-800 bg-slate-900/40 rounded-lg flex flex-col h-[560px] overflow-hidden">
                   <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 bg-slate-900">
                     <span className="text-xs font-bold text-slate-300">Live Transcription (faster-whisper)</span>
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                    <span className={`w-2 h-2 rounded-full ${session && session.phone_connected ? "bg-emerald-500 animate-pulse" : "bg-slate-600"}`}></span>
                   </div>
                   <div ref={scrollRef} className="flex-1 overflow-y-auto p-2">
                     {lines.length === 0 && (
-                      <div className="p-4 text-center text-xs text-slate-500">Connecting to live audio stream...</div>
+                      <div className="p-4 text-center text-xs text-slate-500">
+                        {session && session.phone_connected ? "Listening… speech will appear here every ~3 seconds." : "Connect a phone above to start live transcription."}
+                      </div>
                     )}
                     {lines.map((l, i) => (
                       <TranscriptLine key={i} line={l} isNew={i === lines.length - 1} />
@@ -559,7 +704,7 @@
                   <div className="border border-slate-800 bg-slate-900/40 rounded-lg p-5">
                     <div className="flex items-center justify-between mb-2">
                       <span className="text-xs font-bold text-slate-300">Stress Vulnerability Index</span>
-                      <span className="text-[11px] font-mono text-slate-500">λ = 0.3</span>
+                      <span className="text-[11px] font-mono text-slate-500">λ = 0.3{current.windowId ? ` · win #${current.windowId}` : ""}</span>
                     </div>
                     <SVIGauge svi={current.svi} />
                   </div>
@@ -567,12 +712,12 @@
                   <div className="border border-slate-800 bg-slate-900/40 rounded-lg p-5 flex-1 flex flex-col justify-between">
                     <div className="flex items-center justify-between mb-3">
                       <span className="text-xs font-bold text-slate-300">Voice Biomarkers (openSMILE)</span>
-                      <span className="text-[10px] text-emerald-400 font-mono">&lt;50ms RAM</span>
+                      <span className="text-[10px] text-emerald-400 font-mono">live · 3 s window</span>
                     </div>
                     <Meter label="Jitter (vocal cord trembling)" value={current.jitter} max={0.1} unit="" warn={50} />
                     <Meter label="Shimmer (sobbing / breathlessness)" value={current.shimmer} max={2.5} unit=" dB" warn={50} />
                     <Meter label="Harmonics-to-noise ratio" value={current.hnr} max={25.0} unit=" dB" warn={200} />
-                    <Meter label="F0 Pitch (Hz)" value={current.f0} max={300.0} unit=" Hz" warn={70} />
+                    <Meter label="F0 Pitch (Hz)" value={current.f0} max={400.0} unit=" Hz" warn={75} />
                   </div>
                 </div>
 
@@ -585,12 +730,7 @@
 
                   <div className="border border-slate-800 bg-slate-900/40 rounded-lg p-5 flex-1">
                     <div className="text-xs font-bold text-slate-300 mb-3">Emergency Actions (HITL Gate)</div>
-                    <ActionCards
-                      band={band}
-                      coords="12.9716° N, 77.5946° E"
-                      onDispatch={handleDispatch}
-                      isDispatched={isDispatched}
-                    />
+                    <ActionCards band={band} coords="12.9716° N, 77.5946° E" onDispatch={handleDispatch} isDispatched={isDispatched} />
                   </div>
                 </div>
               </div>
@@ -604,7 +744,7 @@
                     <h2 className="text-sm font-bold text-slate-200">Forensic Audio Clip & Call Recording Ingestion</h2>
                   </div>
                   <p className="text-xs text-slate-400 mb-6">
-                    Upload pre-recorded audio evidence or raw telephone calls (.wav, .mp3, .flac). The backend extracts physical vocal biomarkers with openSMILE, performs automated speech-to-text with faster-whisper, evaluates trauma text classifiers on GPU, and recalculates the Stress Vulnerability Index.
+                    Upload pre-recorded audio evidence or phone call recordings (.wav, .mp3, .m4a, .flac, .webm). The backend extracts vocal biomarkers with openSMILE, transcribes with faster-whisper, runs the trauma text classifier, and recalculates the Stress Vulnerability Index for this call.
                   </p>
                   <AudioUploadBlock onAnalyzeComplete={handleAudioAnalyzeComplete} />
                 </div>
@@ -614,9 +754,10 @@
             {activeTab === "transcript" && (
               <div className="border border-slate-800 bg-slate-900/40 rounded-lg flex flex-col h-[640px] overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-800 bg-slate-900 font-bold text-xs">
-                  Full Session Transcript Feed
+                  Full Session Transcript Feed ({lines.length} segments)
                 </div>
                 <div className="flex-1 overflow-y-auto p-3">
+                  {lines.length === 0 && <div className="p-4 text-center text-xs text-slate-500">No speech transcribed yet.</div>}
                   {lines.map((l, i) => (
                     <TranscriptLine key={i} line={l} isNew={i === lines.length - 1} />
                   ))}
@@ -631,11 +772,25 @@
                   <SVIGauge svi={current.svi} />
                 </div>
                 <div className="border border-slate-800 bg-slate-900/40 p-6 rounded-lg">
-                  <span className="text-xs font-bold text-slate-300 block mb-4">Detailed Acoustic Features</span>
+                  <span className="text-xs font-bold text-slate-300 block mb-4">Detailed Acoustic & NLP Features</span>
                   <Meter label="Jitter (vocal cord trembling)" value={current.jitter} max={0.1} unit="" warn={50} />
                   <Meter label="Shimmer (sobbing)" value={current.shimmer} max={2.5} unit=" dB" warn={50} />
                   <Meter label="Harmonics-to-noise ratio" value={current.hnr} max={25.0} unit=" dB" warn={200} />
-                  <Meter label="F0 pitch variance" value={current.f0} max={300.0} unit=" Hz" warn={70} />
+                  <Meter label="F0 pitch mean" value={current.f0} max={400.0} unit=" Hz" warn={75} />
+                  <Meter label="Speech rate" value={current.wpm} max={320.0} unit=" wpm" warn={65} />
+                  <Meter label="P(suicide) — text classifier" value={current.p_suicide} max={1.0} unit="" warn={80} />
+                  <Meter label="P(panic) — text classifier" value={current.p_panic} max={1.0} unit="" warn={80} />
+                </div>
+                <div className="border border-slate-800 bg-slate-900/40 p-6 rounded-lg md:col-span-2">
+                  <span className="text-xs font-bold text-slate-300 block mb-3">Engine Flags</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    {[["BPAB (physical listener)", "bpab"], ["ASD-NSE (dissonance)", "asd_nse"], ["SLP-AKG (legal)", "slp_akg"], ["NC-ACSM (stealth)", "nc_acsm"]].map(([label, k]) => (
+                      <div key={k} className="border border-slate-800 rounded p-2.5 bg-slate-950/40">
+                        <div className="text-[10px] uppercase text-slate-500 font-semibold">{label}</div>
+                        <div className="text-slate-200 mt-0.5">{(current.flags && current.flags[k]) || "—"}</div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
@@ -653,11 +808,11 @@
               </div>
             )}
 
-            {activeTab === "history" && <AuditHistory entries={auditEntries} />}
+            {activeTab === "history" && <AuditHistory entries={auditEntries} chainValid={chainValid} />}
           </div>
 
-          <footer className="px-6 py-3 border-t border-slate-800 bg-slate-900/40 text-[11px] text-slate-500 flex justify-between">
-            <span>RTSAM Live Helpline Telemetry · Connected to backend on port 8000</span>
+          <footer className="px-6 py-3 border-t border-slate-800 bg-slate-900/40 text-[11px] text-slate-500 flex flex-wrap gap-2 justify-between">
+            <span>RTSAM Live Helpline Telemetry · {connected ? `connected to ${window.location.host}` : "reconnecting to backend…"}</span>
             <span>Evidentiary requirements compliant with Section 63 BSA 2023</span>
           </footer>
         </div>
