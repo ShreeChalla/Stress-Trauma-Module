@@ -11,11 +11,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import numpy as np
 
+import torch
+
 import audit_log
 import svi_engine
 from audio_features import extract_features, extract_features_array, load_audio_array
 from asr_engine import RealtimeASREngine, AudioBufferManager
 from call_script import SCRIPTED_WINDOWS, CALL_SCRIPT
+from stress_model_inference import get_stress_predictor
 
 app = FastAPI(title="RTSAM Backend - CUDA Accelerated Multimodal Helpline Triage")
 
@@ -61,9 +64,11 @@ def get_dashboard():
 
 @app.get("/health")
 def health():
+    predictor = get_stress_predictor()
     return {
         "status": "ok",
-        "cuda_available": False,
+        "cuda_available": torch.cuda.is_available(),
+        "stress_model_loaded": predictor.loaded,
         "engine": "RTSAM CUDA/CPU Pipeline"
     }
 
@@ -162,6 +167,14 @@ async def live_call_stream(
                 # 1. Acoustic biomarker extraction (<50ms via openSMILE / fast DSP)
                 acoustic = extract_features_array(audio_window, sr=16000)
 
+                # 1b. PyTorch StressMLP acoustic stress classification
+                ml_res = get_stress_predictor().predict(audio_window, sr=16000, features=acoustic)
+                combined_acoustic_score = (
+                    0.5 * acoustic["acoustic_score"] + 0.5 * ml_res["stress_probability"]
+                    if ml_res["model_loaded"]
+                    else acoustic["acoustic_score"]
+                )
+
                 # 2. Real-time ASR via faster-whisper on GPU
                 transcript = asr.transcribe_window(audio_window) if len(audio_window) > 0 else ""
 
@@ -170,7 +183,7 @@ async def live_call_stream(
 
                 # 4. SVI Late Fusion calculation
                 raw_svi, delta_crit, category, trigger = svi_engine.compute_svi(
-                    a_t=acoustic["acoustic_score"],
+                    a_t=combined_acoustic_score,
                     t_t=max(p_suicide, p_panic),
                     b_t=0.1,
                     p_suicide=p_suicide,
@@ -195,6 +208,7 @@ async def live_call_stream(
                         "hnr_db": acoustic["hnr_db"],
                         "speech_rate_wpm": acoustic.get("speech_rate_wpm", 0.0),
                     },
+                    "ml_telemetry": ml_res,
                     "nlp_telemetry": {
                         "transcript": transcript or "[ambient audio monitored]",
                         "p_suicide": round(p_suicide, 2),
@@ -302,13 +316,21 @@ async def analyze_audio(call_id: str, file: UploadFile = File(...)):
     asr = get_asr_engine()
     transcript = asr.transcribe_window(audio_arr, sr=16000) if len(audio_arr) > 0 else ""
 
+    # 1b. PyTorch StressMLP acoustic stress classification
+    ml_res = get_stress_predictor().predict(audio_arr, sr=sr, features=features)
+    combined_acoustic_score = (
+        0.5 * features["acoustic_score"] + 0.5 * ml_res["stress_probability"]
+        if ml_res["model_loaded"]
+        else features["acoustic_score"]
+    )
+
     # 2. Textual trauma classification
     classifier = svi_engine.get_text_classifier()
     p_suicide, p_panic, flags = classifier.analyze_text(transcript)
 
     # 3. Multimodal SVI Late Fusion
     raw_svi, delta_crit, category, trigger = svi_engine.compute_svi(
-        a_t=features["acoustic_score"],
+        a_t=combined_acoustic_score,
         t_t=max(p_suicide, p_panic),
         b_t=0.1,
         p_suicide=p_suicide,
@@ -335,6 +357,7 @@ async def analyze_audio(call_id: str, file: UploadFile = File(...)):
             "shimmer_db": features["shimmer_db"],
             "hnr_db": features["hnr_db"],
         },
+        "ml_telemetry": ml_res,
         "nlp_telemetry": {
             "transcript": transcript or "[Audio analyzed: ambient noise / unvoiced]",
             "p_suicide": round(p_suicide, 2),
