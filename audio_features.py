@@ -17,7 +17,6 @@ Performs acoustic and speech analysis for emergency crisis helpline triage:
 """
 import io
 import os
-import math
 import numpy as np
 import soundfile as sf
 import scipy.signal

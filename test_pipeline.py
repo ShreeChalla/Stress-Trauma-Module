@@ -2,8 +2,6 @@
 Test suite to verify SVI Sigmoid Late Fusion, deterministic hard overrides,
 acoustic subscore normalization, and JSON payload contracts.
 """
-import math
-import sys
 import unittest
 
 # Import modules to test

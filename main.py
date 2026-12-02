@@ -301,12 +301,11 @@ async def analyze_audio(call_id: str = PathParam(pattern=CALL_ID), file: UploadF
     if not content:
         raise HTTPException(status_code=422, detail="Uploaded file is empty")
 
-    def _run():
-        with io.BytesIO(content) as mem_file:
+    def _run(data: bytes):
+        with io.BytesIO(data) as mem_file:
             audio_arr, sr = load_audio_array(mem_file, target_sr=live_session.SAMPLE_RATE)
         if len(audio_arr) == 0:
             raise ValueError("Audio file contains no samples")
-        session = live_session.get_session(call_id)
         # A recording is scored on its own: a fresh smoother, so it neither inherits the
         # previous upload's score nor disturbs the live call's EMA.
         payload = live_session.analyze_audio_window(
@@ -317,7 +316,7 @@ async def analyze_audio(call_id: str = PathParam(pattern=CALL_ID), file: UploadF
         return payload
 
     try:
-        payload = await asyncio.to_thread(_run)
+        payload = await asyncio.to_thread(_run, content)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=f"Audio analysis failed: {e}")
     finally:
