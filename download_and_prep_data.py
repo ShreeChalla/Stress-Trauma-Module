@@ -11,12 +11,10 @@ Stress Mapping:
 - High-stress (1): angry, fearful, disgust, frustrated, excited, surprised
 """
 import os
-import sys
 import zipfile
 import io
 import urllib.request
 import pandas as pd
-import numpy as np
 import soundfile as sf
 from tqdm import tqdm
 

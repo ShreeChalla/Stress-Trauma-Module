@@ -94,7 +94,7 @@ Known and accepted (not errors):
 - The browser console warns that the Tailwind CDN and in-browser Babel are for development. That's fine for a prototype; precompile for production.
 - `/docs` (Swagger UI) is available on the LAN dashboard port, but not on the public telephony port.
 - The server checks Hugging Face for model updates at start-up. Cached models are used if offline.
-- No trained StressMLP weights exist on this machine (`../data` is absent), so the neural classifier shows "Model not trained" until your teammate trains it or copies `stress_mlp.pt` + `mlp_model_metadata.json` into `models/`.
+- **StressMLP trained and installed (2026-12-02):** `models/stress_mlp.pt` was trained on 4,142 clips (CREMA-D and SAVEE, 50 speakers, speaker-independent split) using the fixed features. Test accuracy **65.7%**, macro-F1 0.66 (chance is 50%). It's a modest signal, so the SVI blends it 50/50 with the rule-based acoustic score, and the text and lexicon overrides still decide CRITICAL. On synthetic text-to-speech voices it reads about 97% "High Stress" (out of its training domain); on unseen human clips it separates calm from stressed speech. RAVDESS failed to download and was skipped.
 
 ## C. Scripted prototype removed
 - Deleted `call_script.py` (`SCRIPTED_WINDOWS`, `CALL_SCRIPT`) and `rstam_counselor_dashboard.jsx` (a client-side scripted copy).
