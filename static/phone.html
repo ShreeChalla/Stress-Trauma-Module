@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#020617">
+  <title>RTSAM Phone Link</title>
+  <style>
+    :root { --bg:#020617; --card:#0f172a; --line:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --cyan:#22d3ee; --green:#34d399; --red:#f87171; --amber:#fbbf24; }
+    * { box-sizing: border-box; }
+    html, body { margin:0; background:var(--bg); color:var(--text); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    main { max-width: 440px; margin: 0 auto; padding: 24px 16px 40px; min-height: 100vh; display:flex; flex-direction:column; gap:16px; }
+    h1 { font-size: 18px; margin: 0; color: var(--cyan); }
+    .sub { font-size: 13px; color: var(--muted); margin: 4px 0 0; }
+    .card { background: var(--card); border:1px solid var(--line); border-radius: 12px; padding: 16px; }
+    label.consent { display:flex; gap:12px; align-items:flex-start; font-size: 14px; line-height: 1.45; }
+    label.consent input { width: 22px; height: 22px; margin-top: 2px; flex-shrink: 0; accent-color: var(--cyan); }
+    button { font: inherit; border: 0; border-radius: 999px; width: 100%; padding: 18px; font-size: 17px; font-weight: 700; cursor: pointer; }
+    #start { background: var(--cyan); color: #04202a; }
+    #start:disabled { background: #334155; color: #64748b; cursor: not-allowed; }
+    #stop { background: #7f1d1d; color: #fee2e2; display:none; }
+    #decline { background: transparent; color: var(--muted); border: 1px solid var(--line); padding: 12px; font-size: 14px; font-weight: 500; }
+    .status { display:flex; align-items:center; gap:10px; font-size: 15px; font-weight: 600; }
+    .dot { width: 12px; height: 12px; border-radius: 50%; background: #475569; flex-shrink:0; }
+    .dot.live { background: var(--green); box-shadow: 0 0 0 0 rgba(52,211,153,.7); animation: pulse 1.6s infinite; }
+    .dot.warn { background: var(--amber); }
+    .dot.err { background: var(--red); }
+    @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(52,211,153,.6);} 70% { box-shadow: 0 0 0 12px rgba(52,211,153,0);} 100% { box-shadow: 0 0 0 0 rgba(52,211,153,0);} }
+    .meter { height: 10px; background: var(--line); border-radius: 6px; overflow: hidden; margin-top: 14px; }
+    .meter > div { height: 100%; width: 0%; background: linear-gradient(90deg, var(--green), var(--cyan)); transition: width 120ms linear; }
+    .meta { font-size: 12px; color: var(--muted); margin-top: 10px; font-family: ui-monospace, Menlo, Consolas, monospace; word-break: break-all; }
+    .msg { font-size: 13px; line-height: 1.5; padding: 12px; border-radius: 10px; display:none; }
+    .msg.err { display:block; background: rgba(248,113,113,.1); border: 1px solid rgba(248,113,113,.35); color: #fecaca; }
+    .msg.info { display:block; background: rgba(34,211,238,.08); border: 1px solid rgba(34,211,238,.3); color: #a5f3fc; }
+    footer { margin-top:auto; font-size: 11px; color: #475569; text-align:center; }
+  </style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>RTSAM · Phone Audio Link</h1>
+    <p class="sub">Call <span id="callId">—</span> · streams this phone's microphone to the counselor dashboard</p>
+  </div>
+
+  <div class="card">
+    <label class="consent">
+      <input type="checkbox" id="consent">
+      <span>I consent to my voice being processed by AI (speech-to-text and voice stress analysis) for this call. Audio is held only in memory and is not stored. <em>(DPDP Act 2023)</em></span>
+    </label>
+  </div>
+
+  <button id="start" disabled>Start live audio</button>
+  <button id="stop">Stop</button>
+  <button id="decline">I do not consent — talk to a counselor without AI</button>
+
+  <div class="card">
+    <div class="status"><span class="dot" id="dot"></span><span id="statusText">Not connected</span></div>
+    <div class="meter"><div id="level"></div></div>
+    <div class="meta" id="meta">Server: <span id="host"></span></div>
+  </div>
+
+  <div class="msg" id="msg"></div>
+
+  <footer>Keep this page open and the screen on while the call is active.</footer>
+</main>
+
+<script src="/static/mic-streamer.js"></script>
+<script>
+  const params = new URLSearchParams(location.search);
+  const callId = params.get("call_id") || "browser-test";
+  document.getElementById("callId").textContent = callId;
+  document.getElementById("host").textContent = location.host;
+
+  const $ = (id) => document.getElementById(id);
+  const consent = $("consent"), startBtn = $("start"), stopBtn = $("stop"), declineBtn = $("decline");
+  let streamer = null, wakeLock = null, windows = 0;
+
+  function showMsg(text, kind) { const m = $("msg"); m.className = "msg " + kind; m.textContent = text; }
+  function clearMsg() { $("msg").className = "msg"; }
+
+  const STATUS = {
+    "requesting-mic": ["Waiting for microphone permission…", "warn"],
+    "connecting": ["Connecting to server…", "warn"],
+    "reconnecting": ["Connection lost — reconnecting…", "warn"],
+    "streaming": ["Live — audio streaming to counselor", "live"],
+    "replaced": ["Another device took over this call", "err"],
+    "stopped": ["Stopped", ""],
+  };
+  function setStatus(s) {
+    const [text, cls] = STATUS[s] || [s, ""];
+    $("statusText").textContent = text;
+    $("dot").className = "dot " + cls;
+    const active = s !== "stopped" && s !== "replaced";
+    startBtn.style.display = active ? "none" : "block";
+    stopBtn.style.display = active ? "block" : "none";
+    declineBtn.style.display = active ? "none" : "block";
+  }
+
+  consent.addEventListener("change", () => { startBtn.disabled = !consent.checked; });
+
+  if (!window.isSecureContext) {
+    showMsg("Microphone access requires HTTPS. Open https://" + location.hostname + ":8443" + location.pathname + location.search +
+            " and accept the certificate warning (Advanced → Proceed).", "err");
+  }
+
+  async function requestWakeLock() {
+    try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && streamer && streamer.running) requestWakeLock();
+  });
+
+  startBtn.addEventListener("click", async () => {
+    clearMsg();
+    windows = 0;
+    const ua = navigator.userAgent;
+    const device = /Android/i.test(ua) ? "Android phone" : /iPhone|iPad/i.test(ua) ? "iPhone / iPad" : "Browser device";
+    streamer = new MicStreamer({
+      callId,
+      deviceLabel: device,
+      onStatus: setStatus,
+      onLevel: (rms) => { $("level").style.width = Math.min(100, Math.round(Math.sqrt(rms) * 250)) + "%"; },
+      onMessage: (m) => {
+        if (m.type === "ack") { windows = m.window_id; $("meta").textContent = `Server: ${location.host} · ${windows} windows analysed`; }
+        if (m.type === "ready" && m.models_ready === false) showMsg("Connected. AI models are still loading on the server — analysis will start in a moment.", "info");
+        if (m.type === "ready" && m.models_ready) clearMsg();
+        if (m.type === "error") showMsg(m.message, "err");
+      },
+    });
+    try {
+      await streamer.start();
+      requestWakeLock();
+    } catch (e) {
+      streamer.stop();
+      const name = e && e.name;
+      if (name === "NotAllowedError") showMsg("Microphone permission was denied. Allow microphone access for this site in your browser settings and try again.", "err");
+      else if (name === "NotFoundError") showMsg("No microphone was found on this device.", "err");
+      else showMsg(e.message || String(e), "err");
+    }
+  });
+
+  stopBtn.addEventListener("click", () => {
+    if (streamer) streamer.stop();
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    $("level").style.width = "0%";
+  });
+
+  declineBtn.addEventListener("click", () => {
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    const ws = new WebSocket(`${proto}${location.host}/ws/phone-audio?call_id=${encodeURIComponent(callId)}&consent=false`);
+    ws.onmessage = () => showMsg("Understood. No AI processing will happen. A counselor will continue with you directly.", "info");
+    ws.onerror = () => showMsg("Could not reach the server.", "err");
+  });
+
+  setStatus("stopped");
+  $("statusText").textContent = "Not connected";
+</script>
+</body>
+</html>

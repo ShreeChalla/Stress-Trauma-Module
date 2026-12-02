@@ -1,26 +1,65 @@
+"""
+RTSAM backend - live multimodal helpline triage.
+
+Live audio path (no scripted data):
+    phone browser  --(wss) /ws/phone-audio  -->  CallSession  --(ws) /ws/live-call -->  dashboard
+
+Run with `python run_server.py` (HTTP :8000 for this PC + HTTPS :8443 for phones on
+the LAN - mobile browsers only grant microphone access over HTTPS).
+"""
 import asyncio
 import gc
 import io
+import json
+import logging
 import os
-import tempfile
-import time
+import socket
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Header, HTTPException, Query
+from fastapi import FastAPI, File, Header, HTTPException, Path as PathParam, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-import numpy as np
-
-import torch
 
 import audit_log
-import svi_engine
-from audio_features import extract_features, extract_features_array, load_audio_array
-from asr_engine import RealtimeASREngine, AudioBufferManager
-from call_script import SCRIPTED_WINDOWS, CALL_SCRIPT
-from stress_model_inference import get_stress_predictor
+import live_session
+import telephony
+from audio_features import load_audio_array
 
-app = FastAPI(title="RTSAM Backend - CUDA Accelerated Multimodal Helpline Triage")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("rtsam")
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DEFAULT_CALL_ID = "browser-test"
+HTTPS_PORT = int(os.environ.get("RTSAM_HTTPS_PORT", "8443"))
+HTTP_PORT = int(os.environ.get("RTSAM_HTTP_PORT", "8000"))
+
+VALID_SUPERVISOR_TOKENS = {os.environ.get("RTSAM_SUPERVISOR_TOKEN", "demo-supervisor-token")}
+MAX_UPLOAD_BYTES = int(float(os.environ.get("RTSAM_MAX_UPLOAD_MB", "50")) * 1024 * 1024)
+
+# Every call id that arrives in a URL is validated (length + URL/log-safe characters).
+CALL_ID = live_session.CALL_ID_PATTERN
+_HOUSEKEEPING: Optional[asyncio.Task] = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Load Whisper + classifier in the background so the first phone call is not stalled
+    # and the server starts accepting connections immediately.
+    if os.environ.get("RTSAM_SKIP_WARMUP") != "1":
+        threading.Thread(target=live_session.warmup_models, name="model-warmup", daemon=True).start()
+    global _HOUSEKEEPING
+    if _HOUSEKEEPING is None or _HOUSEKEEPING.done():
+        _HOUSEKEEPING = asyncio.create_task(live_session.housekeeping_loop())
+    yield
+
+
+app = FastAPI(title="RTSAM Backend - Live Multimodal Helpline Triage", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -28,368 +67,275 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# In-memory per-call state
-_CALL_STATE: dict[str, dict] = {}
-
-VALID_SUPERVISOR_TOKENS = {"demo-supervisor-token"}
-
-# Lazy singleton ASR engine
-_ASR_ENGINE: Optional[RealtimeASREngine] = None
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+# Telephony webhooks are NOT mounted here: this app listens on the LAN (8000/8443), and the
+# webhooks must only be reachable on the dedicated telephony port (run_server.py, 8001).
 
 
-def get_asr_engine() -> RealtimeASREngine:
-    global _ASR_ENGINE
-    if _ASR_ENGINE is None:
-        _ASR_ENGINE = RealtimeASREngine()
-    return _ASR_ENGINE
+# ---------------------------------------------------------------------------
+# Pages & info
+# ---------------------------------------------------------------------------
+@app.get("/", include_in_schema=False)
+def root():
+    return RedirectResponse("/dashboard")
 
 
-def _get_state(call_id: str) -> dict:
-    if call_id not in _CALL_STATE:
-        _CALL_STATE[call_id] = {
-            "smoother": svi_engine.EmaSmoother(initial=10.0),
-            "last": None,
-            "consent": True,
-        }
-        audit_log.append_entry(call_id, "System", "Call ingested, DPDP consent recorded")
-    return _CALL_STATE[call_id]
-
-
-from fastapi.responses import FileResponse
-
-@app.get("/dashboard")
+@app.get("/dashboard", include_in_schema=False)
 def get_dashboard():
-    return FileResponse("dashboard.html")
+    return FileResponse(BASE_DIR / "dashboard.html")
+
+
+@app.get("/phone", include_in_schema=False)
+def get_phone_page():
+    return FileResponse(STATIC_DIR / "phone.html")
+
 
 @app.get("/health")
 def health():
-    predictor = get_stress_predictor()
+    return {"status": "ok", "engine": "RTSAM Live Pipeline", **live_session.model_status()}
+
+
+def lan_ip_addresses() -> list[str]:
+    ips: list[str] = []
+    try:
+        # The address the OS would use to reach the internet = the LAN-facing interface.
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ips.append(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+@app.get("/api/connect-info")
+def connect_info(request: Request, call_id: str = Query(default=DEFAULT_CALL_ID, pattern=CALL_ID)):
+    """URLs the counselor shows (as a QR code) so the phone can join the call."""
+    ips = lan_ip_addresses()
+    public = os.environ.get("RTSAM_PUBLIC_URL")  # e.g. an ngrok / cloudflared https URL
+    urls = []
+    if public:
+        urls.append(f"{public.rstrip('/')}/phone?call_id={call_id}")
+    urls += [f"https://{ip}:{HTTPS_PORT}/phone?call_id={call_id}" for ip in ips]
     return {
-        "status": "ok",
-        "cuda_available": torch.cuda.is_available(),
-        "stress_model_loaded": predictor.loaded,
-        "engine": "RTSAM CUDA/CPU Pipeline"
+        "call_id": call_id,
+        "helpline_number": os.environ.get("RTSAM_HELPLINE_NUMBER"),
+        "telephony_configured": bool(os.environ.get("RTSAM_TELEPHONY_PUBLIC_URL")),
+        "phone_urls": urls,
+        "lan_ips": ips,
+        "https_port": HTTPS_PORT,
+        "http_port": HTTP_PORT,
+        "request_scheme": request.url.scheme,
     }
 
 
 # ---------------------------------------------------------------------------
-# 1. Main Telemetry WebSocket: /ws/live-call
-#    Accepts mode ("scripted" | "real") and consent (bool)
-#    Emits the exact JSON contract every 3 seconds
+# 1. Phone / microphone ingestion: /ws/phone-audio
+#    Client sends: one JSON text frame {"type":"hello", ...}, then binary frames of
+#    little-endian int16 mono PCM at 16 kHz.
+# ---------------------------------------------------------------------------
+@app.websocket("/ws/phone-audio")
+async def phone_audio(
+    ws: WebSocket,
+    call_id: str = Query(default=DEFAULT_CALL_ID, pattern=CALL_ID),
+    consent: bool = Query(default=True),
+    channel: Optional[str] = Query(default=None, max_length=60),
+    caller: Optional[str] = Query(default=None, max_length=60),
+):
+    await ws.accept()
+    session = live_session.get_session(call_id)
+    # Labels may arrive in the URL too, so a call declined before any hello frame is still
+    # shown with its channel and (masked) caller in the queue.
+    labels = _device_labels({"channel": channel, "caller": caller})
+
+    if not consent:
+        audit_log.append_entry(
+            call_id, "Compliance",
+            "DPDP Act 2023: Caller withheld AI consent on device. No audio ingested; routed to unassisted human queue.",
+        )
+        session.set_call_meta(consent="withheld", channel=labels.get("channel"), caller=labels.get("caller"))
+        notice = _dpdp_notice()
+        await ws.send_json(notice)
+        await session.broadcast(notice)
+        await live_session.notify_lobby()
+        await ws.close(code=1000, reason="Routed to unassisted queue per DPDP consent preference")
+        return
+
+    info = {"device": "unknown device", "sample_rate": live_session.SAMPLE_RATE, **labels}
+    attached = False
+    try:
+        while True:
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+            if message.get("text") is not None:
+                try:
+                    data = json.loads(message["text"])
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue  # ignore malformed control frames instead of crashing the call
+                if data.get("type") == "hello":
+                    info.update({k: v for k, v in data.items() if k in {"device", "user_agent"} and isinstance(v, str)})
+                    info.update(_device_labels(data))
+                    try:
+                        info["sample_rate"] = int(data.get("sample_rate") or live_session.SAMPLE_RATE)
+                    except (TypeError, ValueError):
+                        info["sample_rate"] = -1
+                    if info["sample_rate"] != live_session.SAMPLE_RATE:
+                        await ws.send_json({"type": "error", "message": "Audio must be 16 kHz PCM16 mono"})
+                        await ws.close(code=1003)
+                        return
+                    await session.attach_phone(ws, info)
+                    attached = True
+                    await ws.send_json({"type": "ready", "call_id": call_id, **live_session.model_status()})
+                elif data.get("type") == "ping":
+                    await ws.send_json({"type": "pong"})
+            elif message.get("bytes"):
+                if not attached:
+                    await session.attach_phone(ws, info)
+                    attached = True
+                await session.push_pcm16(message["bytes"])
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await session.detach_phone(ws)
+
+
+def _device_labels(data: dict) -> dict:
+    """Optional display labels from a bridge (e.g. the Phone Link bridge). Length-capped,
+    and a phone number is masked here too, so a full number never reaches the dashboard."""
+    labels = {}
+    for key in ("channel", "caller"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            value = value.strip()[:60]
+            if key == "caller" and sum(c.isdigit() for c in value) >= 5:
+                value = telephony.mask_number(value)
+            labels[key] = value
+    return labels
+
+
+def _dpdp_notice() -> dict:
+    return {"type": "consent_withheld", **live_session.dpdp_notice()}
+
+
+# ---------------------------------------------------------------------------
+# Call queue for the counselor: every incoming phone call appears automatically
+# ---------------------------------------------------------------------------
+@app.get("/api/calls")
+def list_calls():
+    return {"calls": live_session.calls_summary()}
+
+
+@app.websocket("/ws/calls")
+async def calls_lobby(ws: WebSocket):
+    await ws.accept()
+    await live_session.add_lobby(ws)
+    try:
+        while True:
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        live_session.remove_lobby(ws)
+
+
+# ---------------------------------------------------------------------------
+# 2. Counselor telemetry: /ws/live-call
+#    Server pushes: {"type":"session"} status, {"type":"level"} mic level, and the
+#    telemetry contract (window_id, svi_metrics, ...) for every processed window.
 # ---------------------------------------------------------------------------
 @app.websocket("/ws/live-call")
 async def live_call_stream(
     ws: WebSocket,
-    mode: str = Query(default="scripted"),
     consent: bool = Query(default=True),
-    call_id: str = Query(default="live-call-01"),
+    call_id: str = Query(default=DEFAULT_CALL_ID, pattern=CALL_ID),
 ):
     await ws.accept()
 
-    # --- DPDP Act 2023 Compliance Gate ---
     if not consent:
         audit_log.append_entry(
-            call_id,
-            "Compliance",
+            call_id, "Compliance",
             "DPDP Act 2023: Caller withheld AI consent. Decoupling AI pipeline from RAM; routing to unassisted human queue.",
         )
-        await ws.send_json({
-            "status": "UNASSISTED_QUEUE_ROUTED",
-            "compliance": "DPDP_ACT_2023_EXCLUSION",
-            "message": "AI biometric and transcription processing decoupled per user preference.",
-            "system_actions": {
-                "supervisor_barge_in": True,
-                "atss_timer_active": False,
-                "atss_seconds_remaining": 0,
-                "witness_protection_prefilled": False,
-                "police_112_dispatch_ready": False,
-            }
-        })
+        await ws.send_json(_dpdp_notice())
         await ws.close(code=1000, reason="Decoupled to unassisted queue per DPDP consent preference")
-        # Ephemeral RAM purge
         gc.collect()
         return
 
-    audit_log.append_entry(call_id, "System", f"Live call session connected (mode={mode}, DPDP consent=Granted)")
-    state = _get_state(call_id)
-    smoother = state["smoother"]
-
+    session = live_session.get_session(call_id)
+    await session.add_dashboard(ws)
+    audit_log.append_entry(call_id, "System", "Counselor dashboard attached to live call")
     try:
-        if mode == "scripted":
-            # Serve 3-second scripted payloads representing edge cases
-            window_idx = 0
-            while True:
-                payload = SCRIPTED_WINDOWS[window_idx % len(SCRIPTED_WINDOWS)].copy()
-                # Dynamically update window_id
-                payload["window_id"] = window_idx + 1
-
-                # Feed through smoother
-                raw_score = payload["svi_metrics"]["score"]
-                smoothed_score = smoother.force(raw_score) if payload["svi_metrics"]["category"] == "CRITICAL_RISK" else smoother.update(raw_score)
-                payload["svi_metrics"]["score"] = round(smoothed_score)
-
-                state["last"] = payload
-                await ws.send_json(payload)
-
-                window_idx += 1
-                await asyncio.sleep(3.0)
-
-        elif mode == "real":
-            # Production GPU ingestion pipeline
-            asr = get_asr_engine()
-            classifier = svi_engine.get_text_classifier()
-            buffer_manager = AudioBufferManager(sr=16000, window_sec=3.0, overlap_sec=0.5)
-            window_id = 1
-
-            # Ephemeral RAM isolation: Audio is processed via buffers and explicitly collected
-            while True:
-                try:
-                    # Wait for incoming audio chunk (bytes or json)
-                    message = await asyncio.wait_for(ws.receive(), timeout=3.5)
-                except asyncio.TimeoutError:
-                    message = None
-
-                if message and "bytes" in message and message["bytes"]:
-                    raw_bytes = message["bytes"]
-                    # In-memory RAM buffer
-                    with io.BytesIO(raw_bytes) as mem_buf:
-                        try:
-                            # 16-bit PCM or wav array
-                            chunk_arr = np.frombuffer(mem_buf.getvalue(), dtype=np.int16).astype(np.float32) / 32768.0
-                            buffer_manager.append(chunk_arr)
-                        except Exception as e:
-                            pass
-
-                # If we have reached a 3-second window or tick
-                audio_window = buffer_manager.pop_window() if buffer_manager.has_window() else np.zeros(48000, dtype=np.float32)
-
-                # 1. Acoustic biomarker extraction (<50ms via openSMILE / fast DSP)
-                acoustic = extract_features_array(audio_window, sr=16000)
-
-                # 1b. PyTorch StressMLP acoustic stress classification
-                ml_res = get_stress_predictor().predict(audio_window, sr=16000, features=acoustic)
-                combined_acoustic_score = (
-                    0.5 * acoustic["acoustic_score"] + 0.5 * ml_res["stress_probability"]
-                    if ml_res["model_loaded"]
-                    else acoustic["acoustic_score"]
-                )
-
-                # 2. Real-time ASR via faster-whisper on GPU
-                transcript = asr.transcribe_window(audio_window) if len(audio_window) > 0 else ""
-
-                # 3. Transformer text classification on GPU
-                p_suicide, p_panic, flags = classifier.analyze_text(transcript)
-
-                # 4. SVI Late Fusion calculation
-                raw_svi, delta_crit, category, trigger = svi_engine.compute_svi(
-                    a_t=combined_acoustic_score,
-                    t_t=max(p_suicide, p_panic),
-                    b_t=0.1,
-                    p_suicide=p_suicide,
-                    p_panic=p_panic,
-                    has_explicit_marker=flags.get("critical_marker", False),
-                )
-
-                smoothed_svi = smoother.force(raw_svi) if delta_crit > 0 else smoother.update(raw_svi)
-
-                is_critical = category == "CRITICAL_RISK"
-                payload = {
-                    "window_id": window_id,
-                    "svi_metrics": {
-                        "score": round(smoothed_svi),
-                        "category": category,
-                        "primary_trigger": flags.get("primary_trigger", trigger),
-                    },
-                    "acoustic_telemetry": {
-                        "pitch_f0_mean": acoustic["pitch_f0_mean"],
-                        "jitter": acoustic["jitter"],
-                        "shimmer_db": acoustic["shimmer_db"],
-                        "hnr_db": acoustic["hnr_db"],
-                        "speech_rate_wpm": acoustic.get("speech_rate_wpm", 0.0),
-                    },
-                    "ml_telemetry": ml_res,
-                    "nlp_telemetry": {
-                        "transcript": transcript or "[ambient audio monitored]",
-                        "p_suicide": round(p_suicide, 2),
-                        "p_panic": round(p_panic, 2),
-                    },
-                    "engine_flags": {
-                        "bpab": acoustic.get("bpab_status", "Background Acoustic Monitored"),
-                        "asd_nse": "Acoustic-Semantic Dissonance High" if abs(acoustic["acoustic_score"] - p_panic) > 0.4 else "Nominal",
-                        "slp_akg": "Civil Rights Violation Flagged" if (flags.get("civil_rights_violation") or flags.get("sc_st_violation")) else "None",
-                        "nc_acsm": "Stealth Mode Standby" if is_critical else "Standard Audio Mode",
-                    },
-                    "system_actions": {
-                        "supervisor_barge_in": is_critical,
-                        "atss_timer_active": is_critical,
-                        "atss_seconds_remaining": 22 if is_critical else 0,
-                        "witness_protection_prefilled": bool(flags.get("civil_rights_violation") or flags.get("sc_st_violation")),
-                        "police_112_dispatch_ready": is_critical,
-                    },
-                }
-
-                state["last"] = payload
-                await ws.send_json(payload)
-                window_id += 1
-
-                # If running loop without client pushing bytes, sleep window
-                if not message:
-                    await asyncio.sleep(3.0)
-
-    except WebSocketDisconnect:
-        audit_log.append_entry(call_id, "System", "Live call WebSocket disconnected.")
-    finally:
-        # Ephemeral RAM Isolation: explicitly collect and clear memory
-        gc.collect()
-
-
-# ---------------------------------------------------------------------------
-# 2. Backward-Compatible Call Stream: /ws/calls/{call_id}/stream
-# ---------------------------------------------------------------------------
-@app.websocket("/ws/calls/{call_id}/stream")
-async def legacy_call_stream(ws: WebSocket, call_id: str):
-    await ws.accept()
-    state = _get_state(call_id)
-    smoother = state["smoother"]
-    try:
-        step_index = 0
         while True:
-            step = CALL_SCRIPT[step_index]
-            p_suicide = 0.90 if "suicidal" in step.get("flags", []) else 0.02
-            p_panic = 0.85 if "critical override" in step.get("flags", []) else 0.15
-            has_crit = any(f in {"critical override", "weapon", "hostage"} for f in step.get("flags", []))
-
-            # Normalize acoustic params
-            a_score = svi_engine.WEIGHTS["acoustic"] * (step["jitter"] / 4.0 + step["shimmer"] / 8.0)
-            raw_svi, delta_crit, category, _ = svi_engine.compute_svi(
-                a_t=a_score,
-                t_t=p_panic,
-                b_t=0.8 if step.get("is_freeze") else 0.0,
-                p_suicide=p_suicide,
-                p_panic=p_panic,
-                has_explicit_marker=has_crit,
-            )
-
-            smoothed_svi = smoother.force(raw_svi) if delta_crit > 0 else smoother.update(raw_svi)
-            band = "Critical" if category == "CRITICAL_RISK" else ("High" if category == "HIGH_RISK" else ("Moderate" if category == "MODERATE_RISK" else "Low"))
-
-            message = {
-                "transcriptLine": {
-                    "speaker": step["speaker"],
-                    "text": step["text"],
-                    "flag": step["flags"][0] if step.get("flags") else None,
-                },
-                "svi": round(smoothed_svi, 1),
-                "jitter": step["jitter"],
-                "shimmer": step["shimmer"],
-                "hnr": step["hnr"],
-                "f0": step["f0_var"],
-                "band": band,
-            }
-            state["last"] = message
-            await ws.send_json(message)
-
-            step_index = (step_index + 1) % len(CALL_SCRIPT)
-            await asyncio.sleep(3.0)
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+            # Dashboards may send {"type":"status"} to request a fresh status frame.
+            if message.get("text"):
+                await ws.send_json(session.status())
     except WebSocketDisconnect:
         pass
     finally:
-        gc.collect()
+        session.remove_dashboard(ws)
 
 
 # ---------------------------------------------------------------------------
-# 3. Audio Analysis: POST /calls/{call_id}/analyze-audio
+# 3. Recorded audio analysis: POST /calls/{call_id}/analyze-audio
 # ---------------------------------------------------------------------------
 @app.post("/calls/{call_id}/analyze-audio")
-async def analyze_audio(call_id: str, file: UploadFile = File(...)):
-    # Ephemeral RAM buffer
-    content = await file.read()
-    with io.BytesIO(content) as mem_file:
-        try:
-            audio_arr, sr = load_audio_array(mem_file, target_sr=16000)
-            features = extract_features_array(audio_arr, sr=sr)
-        except Exception as e:
-            raise HTTPException(status_code=422, detail=f"Audio analysis failed: {str(e)}")
+async def analyze_audio(call_id: str = PathParam(pattern=CALL_ID), file: UploadFile = File(...)):
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"File too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
+    if not content:
+        raise HTTPException(status_code=422, detail="Uploaded file is empty")
 
-    # 1. Real-time ASR on uploaded audio
-    asr = get_asr_engine()
-    transcript = asr.transcribe_window(audio_arr, sr=16000) if len(audio_arr) > 0 else ""
+    def _run():
+        with io.BytesIO(content) as mem_file:
+            audio_arr, sr = load_audio_array(mem_file, target_sr=live_session.SAMPLE_RATE)
+        if len(audio_arr) == 0:
+            raise ValueError("Audio file contains no samples")
+        session = live_session.get_session(call_id)
+        # A recording is scored on its own: a fresh smoother, so it neither inherits the
+        # previous upload's score nor disturbs the live call's EMA.
+        payload = live_session.analyze_audio_window(
+            audio_arr, live_session.svi_engine.EmaSmoother(), "upload", sr=sr, source="upload", include_features=True
+        )
+        payload["duration_sec"] = round(len(audio_arr) / sr, 2)
+        del audio_arr
+        return payload
 
-    # 1b. PyTorch StressMLP acoustic stress classification
-    ml_res = get_stress_predictor().predict(audio_arr, sr=sr, features=features)
-    combined_acoustic_score = (
-        0.5 * features["acoustic_score"] + 0.5 * ml_res["stress_probability"]
-        if ml_res["model_loaded"]
-        else features["acoustic_score"]
+    try:
+        payload = await asyncio.to_thread(_run)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=f"Audio analysis failed: {e}")
+    finally:
+        del content
+        gc.collect()
+
+    category = payload["svi_metrics"]["category"]
+    payload["svi"] = payload["svi_metrics"]["score"]
+    payload["category"] = category
+    payload["band"] = live_session.category_to_band(category)
+
+    session = live_session.get_session(call_id)
+    session.last = payload
+    session.history.append(payload)
+    audit_log.append_entry(
+        call_id, "AI", f"Recording analyzed: '{file.filename}' (SVI {payload['svi']} - {category})"
     )
-
-    # 2. Textual trauma classification
-    classifier = svi_engine.get_text_classifier()
-    p_suicide, p_panic, flags = classifier.analyze_text(transcript)
-
-    # 3. Multimodal SVI Late Fusion
-    raw_svi, delta_crit, category, trigger = svi_engine.compute_svi(
-        a_t=combined_acoustic_score,
-        t_t=max(p_suicide, p_panic),
-        b_t=0.1,
-        p_suicide=p_suicide,
-        p_panic=p_panic,
-        has_explicit_marker=flags.get("critical_marker", False),
-    )
-
-    state = _get_state(call_id)
-    smoother = state["smoother"]
-    smoothed_svi = smoother.force(raw_svi) if delta_crit > 0 else smoother.update(raw_svi)
-    band = "Critical" if category == "CRITICAL_RISK" else ("High" if category == "HIGH_RISK" else ("Moderate" if category == "MODERATE_RISK" else "Low"))
-
-    is_critical = category == "CRITICAL_RISK"
-    payload = {
-        "window_id": "upload",
-        "svi_metrics": {
-            "score": round(smoothed_svi),
-            "category": category,
-            "primary_trigger": flags.get("primary_trigger", trigger),
-        },
-        "acoustic_telemetry": {
-            "pitch_f0_mean": features["pitch_f0_mean"],
-            "jitter": features["jitter"],
-            "shimmer_db": features["shimmer_db"],
-            "hnr_db": features["hnr_db"],
-        },
-        "ml_telemetry": ml_res,
-        "nlp_telemetry": {
-            "transcript": transcript or "[Audio analyzed: ambient noise / unvoiced]",
-            "p_suicide": round(p_suicide, 2),
-            "p_panic": round(p_panic, 2),
-        },
-        "engine_flags": {
-            "bpab": "Uploaded Recording Analyzed",
-            "asd_nse": "Acoustic-Semantic Dissonance High" if abs(features["acoustic_score"] - p_panic) > 0.4 else "Nominal",
-            "slp_akg": "Civil Rights Violation Flagged" if (flags.get("civil_rights_violation") or flags.get("sc_st_violation")) else "None",
-            "nc_acsm": "Stealth Mode Standby" if is_critical else "Standard Audio Mode",
-        },
-        "system_actions": {
-            "supervisor_barge_in": is_critical,
-            "atss_timer_active": is_critical,
-            "atss_seconds_remaining": 22 if is_critical else 0,
-            "witness_protection_prefilled": bool(flags.get("civil_rights_violation") or flags.get("sc_st_violation")),
-            "police_112_dispatch_ready": is_critical,
-        },
-        "features": features,
-        "svi": round(smoothed_svi, 1),
-        "band": band,
-        "category": category,
-    }
-
-    state["last"] = payload
-    audit_log.append_entry(call_id, "AI", f"Recording analyzed: '{file.filename}' (SVI {smoothed_svi:.0f} - {category})")
-
-    # Clean up
-    del content
-    del audio_arr
-    gc.collect()
-
+    await session.broadcast(payload)
     return payload
 
 
@@ -397,28 +343,32 @@ async def analyze_audio(call_id: str, file: UploadFile = File(...)):
 # 4. Audit Log & State
 # ---------------------------------------------------------------------------
 @app.get("/calls/{call_id}/audit")
-def get_audit(call_id: str):
+def get_audit(call_id: str = PathParam(pattern=CALL_ID)):
     return {"entries": audit_log.get_log(call_id), "chain_valid": audit_log.verify_chain(call_id)}
 
 
 @app.get("/calls/{call_id}/state")
-def get_state(call_id: str):
-    state = _get_state(call_id)
-    return {"last": state["last"], "audit": audit_log.get_log(call_id)}
+def get_state(call_id: str = PathParam(pattern=CALL_ID)):
+    session = live_session.peek_session(call_id)
+    return {
+        "last": session.last if session else None,
+        "session": session.status() if session else None,
+        "audit": audit_log.get_log(call_id),
+    }
 
 
 # ---------------------------------------------------------------------------
-# 5. Dispatch
+# 5. Dispatch (human-in-the-loop gate)
 # ---------------------------------------------------------------------------
 class DispatchRequest(BaseModel):
     coordinates: Optional[str] = None
 
 
 @app.post("/calls/{call_id}/dispatch/{action}")
-def dispatch(
-    call_id: str,
-    action: str,
-    body: DispatchRequest,
+async def dispatch(
+    call_id: str = PathParam(pattern=CALL_ID),
+    action: str = PathParam(),
+    body: Optional[DispatchRequest] = None,
     x_supervisor_token: Optional[str] = Header(default=None),
 ):
     if action not in {"police", "witness-protection"}:
@@ -426,20 +376,15 @@ def dispatch(
     if x_supervisor_token not in VALID_SUPERVISOR_TOKENS:
         raise HTTPException(status_code=401, detail="Supervisor ratification required")
 
-    state = _get_state(call_id)
-    last = state.get("last")
-    is_crit = False
-    if last:
-        if "svi_metrics" in last and last["svi_metrics"].get("category") == "CRITICAL_RISK":
-            is_crit = True
-        elif last.get("band") == "Critical":
-            is_crit = True
-
+    session = live_session.peek_session(call_id)
+    last = session.last if session else None
+    is_crit = bool(last and last.get("svi_metrics", {}).get("category") == "CRITICAL_RISK")
     if not is_crit:
-        raise HTTPException(status_code=409, detail="Dispatch only permitted while band is Critical / CRITICAL_RISK")
+        raise HTTPException(status_code=409, detail="Dispatch only permitted while band is CRITICAL_RISK")
 
     label = "Police Dispatch (112)" if action == "police" else "Witness Protection Docket"
     entry = audit_log.append_entry(
-        call_id, "Supervisor", f"{label} ratified" + (f" — {body.coordinates}" if body.coordinates else "")
+        call_id, "Supervisor", f"{label} ratified" + (f" — {body.coordinates}" if body and body.coordinates else "")
     )
+    await session.broadcast({"type": "dispatch", "action": action, "audit_entry": entry})
     return {"status": "dispatched", "action": action, "audit_entry": entry}

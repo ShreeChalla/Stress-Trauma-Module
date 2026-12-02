@@ -230,11 +230,13 @@ def extract_features_array(signal: np.ndarray, sr: int = 16000) -> dict:
         try:
             df = _SMILE_EXTRACTOR.process_signal(signal, sr)
             
-            # F0 semitones / Hertz
+            # eGeMAPS reports F0 in semitones relative to 27.5 Hz; convert to Hertz
+            # (hz = 27.5 * 2^(st/12)) so pitch_f0_mean / f0_var are real Hz values.
             if "F0semitoneFrom27.5Hz_sma3nz" in df.columns:
-                f0_series = df["F0semitoneFrom27.5Hz_sma3nz"].replace(0, np.nan).dropna()
-                f0_mean = float(f0_series.mean()) if not f0_series.empty else 0.0
-                f0_var = float(f0_series.std()) if not f0_series.empty else 0.0
+                f0_st = df["F0semitoneFrom27.5Hz_sma3nz"].replace(0, np.nan).dropna()
+                f0_hz = 27.5 * np.power(2.0, f0_st.to_numpy(dtype=np.float64) / 12.0)
+                f0_mean = float(np.mean(f0_hz)) if f0_hz.size else 0.0
+                f0_var = float(np.std(f0_hz, ddof=1)) if f0_hz.size > 1 else 0.0
             else:
                 f0_mean, f0_var = 0.0, 0.0
 
@@ -263,7 +265,8 @@ def extract_features_array(signal: np.ndarray, sr: int = 16000) -> dict:
             shimmer_val = 0.0 if np.isnan(shimmer_val) or np.isinf(shimmer_val) else shimmer_val
             hnr_val = 0.0 if np.isnan(hnr_val) or np.isinf(hnr_val) else hnr_val
 
-            a_score = compute_acoustic_subscore(jitter_val, shimmer_val, hnr_val, f0_var)
+            # jitterLocal is a fraction; the A(t) coefficients are calibrated on percent.
+            a_score = compute_acoustic_subscore(jitter_val * 100.0, shimmer_val, hnr_val, f0_var)
             wpm = estimate_speech_rate(signal, sr)
             bpab_meta = analyze_bpab_biomarkers(signal, sr, rms, f0_mean, f0_var, jitter_val, shimmer_val, hnr_val)
 
@@ -388,12 +391,49 @@ def _fallback_dsp_features(y: np.ndarray, sr: int, rms: float) -> dict:
     }
 
 
+def _decode_with_pyav(source, target_sr: int) -> np.ndarray:
+    """Decode any FFmpeg-supported container (m4a/aac/webm/opus/mp3...) to mono float32.
+
+    Uses PyAV directly rather than faster_whisper.audio.decode_audio, which passes a
+    `metadata_errors` argument that PyAV >= 14 no longer accepts.
+    """
+    import av
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=target_sr)
+    chunks = []
+    with av.open(source, mode="r") as container:
+        stream = next((s for s in container.streams if s.type == "audio"), None)
+        if stream is None:
+            raise ValueError("no audio stream found")
+        for frame in container.decode(stream):
+            for out in resampler.resample(frame):
+                chunks.append(out.to_ndarray().reshape(-1))
+        for out in resampler.resample(None):  # flush
+            chunks.append(out.to_ndarray().reshape(-1))
+    if not chunks:
+        raise ValueError("no audio samples decoded")
+    return (np.concatenate(chunks).astype(np.float32) / 32768.0)
+
+
 def load_audio_array(audio_input, target_sr: int = 16000) -> tuple[np.ndarray, int]:
     """
     Loads audio from filepath, bytes, or file-like object and resamples to target_sr.
     """
     if isinstance(audio_input, (str, bytes, os.PathLike, io.BytesIO)):
-        data, sr = sf.read(audio_input)
+        if isinstance(audio_input, bytes):
+            audio_input = io.BytesIO(audio_input)
+        try:
+            data, sr = sf.read(audio_input)
+        except Exception:
+            # libsndfile cannot read m4a/aac/webm/opus (phone recordings).
+            # Fall back to PyAV (bundled with faster-whisper) which uses FFmpeg.
+            if hasattr(audio_input, "seek"):
+                audio_input.seek(0)
+            try:
+                data = _decode_with_pyav(audio_input, target_sr)
+                sr = target_sr
+            except Exception as e:
+                raise ValueError(f"Unsupported or corrupt audio file ({e})") from e
     elif isinstance(audio_input, np.ndarray):
         data, sr = audio_input, target_sr
     else:

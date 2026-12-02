@@ -1,5 +1,20 @@
 # CNN Training Documentation for RTSAM
 
+> **Current implementation (checked against the code on 2026-12-02).** Parts of this document further down describe an earlier ResNet-50/spectrogram design. What `train_cnn.py` actually trains today is:
+>
+> | | |
+> |---|---|
+> | Model | **StressMLP**: 10 → 64 → 32 → 2 (ReLU, BatchNorm, Dropout 0.3/0.2) |
+> | Input | 10 acoustic features per clip: `pitch_f0_mean, f0_var, jitter, shimmer_db, hnr_db, speech_rate_wpm, acoustic_score, spectral_centroid, rms_energy, zero_crossing_rate` |
+> | Data | `../data/combined/X_*.npy` (N, 10) and `y_*.npy` from `extract_dataset_features.py` (speaker-independent 70/15/15 split) |
+> | Output | `../data/combined/models/stress_mlp.pt` (state_dict), `mlp_model_metadata.json` (incl. feature mean/std), `best_stress_model.pt` (checkpoint) |
+>
+> **Using the trained model in the live app.** `stress_model_inference.py` loads it automatically from `$RTSAM_STRESS_MODEL_DIR`, `./models/` or `../data/combined/models/`. Every 3 s window then gets a stress probability (`ml_telemetry`), shown on the dashboard as *Neural classifier (PyTorch StressMLP)* and blended 50/50 with the rule-based acoustic score in the SVI. Without a model the app still runs and shows "Model not trained".
+>
+> **Re-extract the features before training.** The live pipeline fixed two feature bugs: F0 is now in **Hz** (it was openSMILE semitones) and jitter is scaled ×100. A model trained on features extracted before this fix would see different values at inference. Run `python extract_dataset_features.py`, then `python train_cnn.py`. Both use the same `build_feature_vector()` as the live server, so training and inference can't drift apart.
+>
+> `train_models.py` (classic ML) was removed from the repository. The references to it below are historical.
+
 ## 📚 Project Context
 The **RTSAM (Realtime Stress and Trauma Assessment Module)** backend processes live audio streams to assess stress levels and related risks. It includes:
 - Classic ML models for acoustic feature classification (`train_models.py`).
@@ -108,7 +123,7 @@ python "c:\miniProj\RTSAM\Stress Trauma Module\train_cnn.py"
 ---
 ## 📁 Related Files
 - **`train_cnn.py`** – full script implementing everything described above.
-- **`train_models.py`** – classic ML baseline (Random Forest, XGBoost, SVM). Useful for quick sanity checks.
+- **`stress_model_inference.py`** – loads the trained StressMLP into the live server (see the note at the top).
 - **`README.md`** – overall project description, FastAPI server, telemetry schema, and how to launch the backend.
 ---
 ## 📌 Quick Checklist Before Running
@@ -120,6 +135,4 @@ python "c:\miniProj\RTSAM\Stress Trauma Module\train_cnn.py"
 
 ---
 **That’s the complete documentation you need to understand, run, and customise the CNN component of RTSAM.**
-
-You can open the file directly here: [CNN_Training_Documentation.md](file:///c:/miniProj/RTSAM/Stress%20Trauma%20Module/CNN_Training_Documentation.md)
 

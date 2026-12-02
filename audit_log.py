@@ -15,7 +15,7 @@ import hashlib
 import time
 from typing import Literal
 
-Actor = Literal["System", "AI", "Supervisor"]
+Actor = Literal["System", "AI", "Supervisor", "Compliance", "Device"]
 
 _LOGS: dict[str, list[dict]] = {}
 _GENESIS_HASH = "0" * 8
