@@ -109,7 +109,7 @@ def test_live_phone_stream_to_dashboard_contract(client):
     audit = client.get(f"/calls/{call}/audit").json()
     assert audit["chain_valid"] is True
     actions = " ".join(e["action"] for e in audit["entries"])
-    assert "device connected" in actions and "disconnected" in actions
+    assert "audio connected" in actions and "disconnected" in actions
 
 
 def test_phone_rejects_wrong_sample_rate(client):

@@ -17,6 +17,7 @@ Live call sessions: phone audio in, telemetry out.
 from __future__ import annotations
 
 import asyncio
+import collections
 import gc
 import logging
 import threading
@@ -214,9 +215,19 @@ class CallSession:
         self.call_id = call_id
         self.smoother = svi_engine.EmaSmoother(initial=10.0)
         self.last: Optional[dict] = None
+        # Telemetry history (RAM only) so a counselor opening the call later sees the whole transcript.
+        self.history: collections.deque = collections.deque(maxlen=400)
         self.dashboards: set[WebSocket] = set()
         self.phone: Optional[WebSocket] = None
         self.phone_info: dict = {}
+        self.channel = "Browser device"
+        self.caller = "Browser test device"
+        self.consent = "pending"          # pending | granted | withheld
+        # Only real call activity (phone call, device stream, consent decision) makes a
+        # session show up in the call queue - not a dashboard merely viewing an id.
+        self.is_call = False
+        self.created_at = time.time()
+        self.ended_at: Optional[float] = None
         self.started_at: Optional[float] = None
         self.window_id = 0
         self.silence_seconds = 0.0
@@ -230,12 +241,53 @@ class CallSession:
         audit_log.append_entry(call_id, "System", "Call session created")
 
     # -- status ------------------------------------------------------------
+    def set_call_meta(self, channel: Optional[str] = None, caller: Optional[str] = None,
+                      consent: Optional[str] = None) -> None:
+        self.is_call = True
+        if channel is not None:
+            self.channel = channel
+        if caller is not None:
+            self.caller = caller
+        if consent is not None:
+            self.consent = consent
+
+    def summary(self) -> dict:
+        sm = (self.last or {}).get("svi_metrics", {})
+        if self.phone is not None:
+            state = "live"
+        elif self.consent == "withheld":
+            state = "unassisted"
+        elif self.consent == "pending" and self.ended_at is None:
+            state = "ringing"
+        elif self.consent == "granted" and self.ended_at is None:
+            state = "connecting"  # consent given, audio stream about to start
+        else:
+            state = "ended"
+        return {
+            "call_id": self.call_id,
+            "channel": self.channel,
+            "caller": self.caller,
+            "consent": self.consent,
+            "state": state,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "svi": sm.get("score"),
+            "category": sm.get("category"),
+            "primary_trigger": sm.get("primary_trigger"),
+            "windows_processed": self.window_id,
+        }
+
     def status(self) -> dict:
         return {
             "type": "session",
             "call_id": self.call_id,
             "phone_connected": self.phone is not None,
             "phone_info": self.phone_info,
+            "channel": self.channel,
+            "caller": self.caller,
+            "consent": self.consent,
+            "ended_at": self.ended_at,
             "started_at": self.started_at,
             "windows_processed": self.window_id,
             "windows_dropped": self.windows_dropped,
@@ -265,6 +317,15 @@ class CallSession:
                 pass
         self.phone = ws
         self.phone_info = info
+        self.is_call = True
+        if info.get("channel"):
+            self.channel = info["channel"]
+            if info.get("caller"):
+                self.caller = info["caller"]
+        elif self.channel == "Browser device":
+            self.caller = info.get("device", self.caller)
+        self.consent = "granted"  # a device only attaches after affirmative consent
+        self.ended_at = None
         self.started_at = self.started_at or time.time()
         self._buffer.reset()
         self.silence_seconds = 0.0
@@ -276,9 +337,10 @@ class CallSession:
             self._worker = loop.create_task(self._run_worker())
         audit_log.append_entry(
             self.call_id, "Device",
-            f"Live audio device connected ({info.get('device', 'unknown device')}, DPDP consent=Granted)",
+            f"Live audio connected ({info.get('device', 'unknown device')}, DPDP consent=Granted)",
         )
         await self.broadcast_status()
+        await notify_lobby()
 
     async def detach_phone(self, ws: WebSocket) -> None:
         if self.phone is not ws:
@@ -289,17 +351,25 @@ class CallSession:
         if len(tail) >= SAMPLE_RATE and self._worker is not None and not self._worker.done():
             self._queue.put_nowait(tail.copy())
         self._buffer.reset()
-        audit_log.append_entry(self.call_id, "Device", "Live audio device disconnected; audio buffers purged from RAM")
+        self.ended_at = time.time()
+        audit_log.append_entry(self.call_id, "Device", "Live audio disconnected (call ended); audio buffers purged from RAM")
         gc.collect()
         await self.broadcast_status()
+        await notify_lobby()
 
     async def push_pcm16(self, raw: bytes) -> None:
+        """16 kHz little-endian int16 mono (browser devices)."""
         if len(raw) < 2:
             return
         if len(raw) % 2:
             raw = raw[:-1]
         self.bytes_received += len(raw)
-        chunk = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        await self.push_audio(np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0)
+
+    async def push_audio(self, chunk: np.ndarray) -> None:
+        """16 kHz float32 mono in [-1, 1] from any source (browser, Twilio, Exotel)."""
+        if chunk.size == 0:
+            return
         self._buffer.append(chunk)
 
         now = time.time()
@@ -348,7 +418,9 @@ class CallSession:
                     f"Risk band -> {cat} (SVI {payload['svi_metrics']['score']}; {payload['svi_metrics']['primary_trigger']})",
                 )
             self.last = payload
+            self.history.append(payload)
             await self.broadcast(payload)
+            await notify_lobby()
             if self.phone is not None:
                 try:
                     await self.phone.send_json({"type": "ack", "window_id": payload["window_id"]})
@@ -359,8 +431,8 @@ class CallSession:
     async def add_dashboard(self, ws: WebSocket) -> None:
         self.dashboards.add(ws)
         await ws.send_json(self.status())
-        if self.last:
-            await ws.send_json(self.last)
+        for payload in list(self.history) or ([self.last] if self.last else []):
+            await ws.send_json(payload)
 
     def remove_dashboard(self, ws: WebSocket) -> None:
         self.dashboards.discard(ws)
@@ -377,3 +449,51 @@ def get_session(call_id: str) -> CallSession:
 
 def peek_session(call_id: str) -> Optional[CallSession]:
     return _SESSIONS.get(call_id)
+
+
+# ---------------------------------------------------------------------------
+# Lobby: the counselor dashboard's live list of incoming / active calls
+# ---------------------------------------------------------------------------
+_LOBBY: set[WebSocket] = set()
+
+
+def calls_summary(limit: int = 50) -> list[dict]:
+    calls = [s.summary() for s in _SESSIONS.values() if s.is_call]
+    order = {"live": 0, "connecting": 1, "ringing": 2, "unassisted": 3, "ended": 4}
+    calls.sort(key=lambda c: (order.get(c["state"], 9), -(c["started_at"] or c["created_at"])))
+    return calls[:limit]
+
+
+async def add_lobby(ws: WebSocket) -> None:
+    _LOBBY.add(ws)
+    await ws.send_json({"type": "calls", "calls": calls_summary()})
+
+
+def remove_lobby(ws: WebSocket) -> None:
+    _LOBBY.discard(ws)
+
+
+async def notify_lobby() -> None:
+    if not _LOBBY:
+        return
+    message = {"type": "calls", "calls": calls_summary()}
+    for ws in list(_LOBBY):
+        try:
+            await ws.send_json(message)
+        except Exception:
+            _LOBBY.discard(ws)
+
+
+def dpdp_notice() -> dict:
+    return {
+        "status": "UNASSISTED_QUEUE_ROUTED",
+        "compliance": "DPDP_ACT_2023_EXCLUSION",
+        "message": "AI biometric and transcription processing decoupled per user preference.",
+        "system_actions": {
+            "supervisor_barge_in": True,
+            "atss_timer_active": False,
+            "atss_seconds_remaining": 0,
+            "witness_protection_prefilled": False,
+            "police_112_dispatch_ready": False,
+        },
+    }

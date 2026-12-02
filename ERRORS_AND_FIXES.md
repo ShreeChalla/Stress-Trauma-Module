@@ -43,13 +43,36 @@
 | 24 | Race: the text-classifier singleton could load twice if a call arrived during warm-up | Lock around the singleton. Model inference is serialised with locks |
 | 25 | Mobile browsers block the microphone on `http://LAN-IP` | `run_server.py` serves HTTPS on :8443 with an auto-generated certificate for the LAN IP (same process, shared state) |
 
+## B2. Phone-number (PSTN) integration: issues found and fixed
+
+| # | Error | Fix |
+|---|---|---|
+| 26 | The live audio path needed a QR code and a web page on the caller's phone. Real callers can't be expected to do that | Callers now dial a number. Twilio or Exotel streams the call (`telephony.py`), and the call appears on the dashboard automatically (`/ws/calls` call queue) |
+| 27 | Telephony audio is 8 kHz μ-law, and the pipeline expects 16 kHz PCM. Resampling each 20 ms frame separately causes clicks that corrupt jitter and shimmer | NumPy G.711 decoder (Python 3.13 removed `audioop`) plus a *stateful* 2× FIR upsampler. Tests check pitch accuracy |
+| 28 | Exposing the server to Twilio through a tunnel would also expose the dashboard and crisis transcripts to the internet | Separate telephony-only listener on 127.0.0.1:8001. Only that port is tunnelled (`/dashboard` and `/api/calls` return 404 there) |
+| 29 | Forged webhooks or audio injected into calls | `X-Twilio-Signature` check, plus per-call HMAC stream tokens issued in the TwiML |
+| 30 | Caller phone numbers shown in clear text | Masked on the dashboard and in the audit ledger (`+••••••••5678`) |
+| 31 | A call showed as *ended* between "pressed 1" and the start of the audio stream | New `connecting` state |
+| 32 | Merely opening the dashboard for an id created a phantom "CONSENT IVR" call, which also stopped real calls from auto-opening | Only real call activity registers a call. Regression test added |
+| 33 | Reopening a finished call showed only its last 3-second window | Per-call transcript history (RAM) is replayed to the dashboard |
+
+## B3. Phone Link bridge (own phone, no provider account)
+
+| # | Issue | Fix |
+|---|---|---|
+| 34 | Connecting a real phone call needed a Twilio or Exotel account | `pc_call_bridge.py` captures the caller's voice from Windows Phone Link (WASAPI loopback) and streams it through the existing live path |
+| 35 | WASAPI loopback delivers **no data** while the speakers are silent, so caller pauses vanished and windows went out of real time | `RealtimePacer` pads the gaps with digital silence |
+| 36 | PC audio is 44.1 or 48 kHz stereo. Resampling each callback buffer separately would click | Stateful anti-aliased resampler (FIR state and fractional position carried across buffers). Tests check pitch, continuity and alias rejection |
+| 37 | A bridged call would show as "Browser test device" with no caller label | The `hello` frame carries `channel` and `caller`. The number is masked by the bridge **and** again by the server |
+
 ## C. Scripted prototype removed
 - Deleted `call_script.py` (`SCRIPTED_WINDOWS`, `CALL_SCRIPT`) and `rstam_counselor_dashboard.jsx` (a client-side scripted copy).
 - Removed `mode=scripted` and the legacy `/ws/calls/{id}/stream` endpoint that replayed `CALL_SCRIPT`.
 - `demo_client.py` now simulates a phone by streaming a real recording through the live path.
 
 ## D. Verification after fixes
-- `python -m pytest`: **23 passed**
+- `python -m pytest`: **42 passed** (incl. 11 telephony and 9 Phone Link bridge tests)
+- Phone Link bridge, real loopback capture: a speech clip played on the laptop speakers was captured, appeared as *Phone call · Phone Link* with a masked caller, and was transcribed ("…I wanted to ask about legal aid. I am doing well today, thank you.", LOW risk)
 - Live end-to-end (TTS speech streamed in real time through `/ws/phone-audio`):
 
 | Recording | Result |

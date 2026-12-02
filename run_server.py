@@ -3,9 +3,12 @@ Launch RTSAM for live phone audio.
 
     python run_server.py
 
-Starts ONE process with two listeners sharing the same app state:
-  * http://localhost:8000/dashboard        - counselor dashboard on this computer
-  * https://<LAN-IP>:8443/phone            - page the phone opens (scan the QR code)
+Starts ONE process with three listeners sharing the same live call state:
+  * http://localhost:8000/dashboard        - counselor dashboard (keep private)
+  * http://localhost:8001/telephony/...    - Twilio/Exotel webhooks + media streams ONLY.
+                                             This is the only port to expose via a tunnel
+                                             (cloudflared/ngrok) so callers' calls reach it.
+  * https://<LAN-IP>:8443/phone            - optional browser test device (QR code)
 
 Mobile browsers only allow microphone access on HTTPS pages, so a self-signed
 certificate for this computer's LAN IP is generated in ./certs on first run.
@@ -33,6 +36,7 @@ KEY_FILE = CERT_DIR / "rtsam-key.pem"
 HOST = os.environ.get("RTSAM_HOST", "0.0.0.0")
 HTTP_PORT = int(os.environ.get("RTSAM_HTTP_PORT", "8000"))
 HTTPS_PORT = int(os.environ.get("RTSAM_HTTPS_PORT", "8443"))
+TELEPHONY_PORT = int(os.environ.get("RTSAM_TELEPHONY_PORT", "8001"))
 
 
 def _lan_ips() -> list[str]:
@@ -93,15 +97,22 @@ def ensure_certificate(ips: list[str]) -> None:
 
 async def serve() -> None:
     from main import app
+    from telephony import telephony_app
 
     common = dict(app=app, host=HOST, log_level="info", ws_max_size=4 * 1024 * 1024)
     http = uvicorn.Server(uvicorn.Config(port=HTTP_PORT, **common))
     https = uvicorn.Server(uvicorn.Config(
         port=HTTPS_PORT, ssl_certfile=str(CERT_FILE), ssl_keyfile=str(KEY_FILE), **common
     ))
-    # Only one server should install signal handlers / own the lifespan warm-up.
+    # Telephony ingress: a separate app with only the /telephony routes, bound to
+    # localhost so that it is reachable from outside only through the tunnel.
+    tel = uvicorn.Server(uvicorn.Config(
+        app=telephony_app, host=os.environ.get("RTSAM_TELEPHONY_HOST", "127.0.0.1"),
+        port=TELEPHONY_PORT, log_level="info", lifespan="off", proxy_headers=True, forwarded_allow_ips="*",
+    ))
+    # Only one server should own the lifespan (model warm-up).
     https.config.lifespan = "off"
-    await asyncio.gather(http.serve(), https.serve())
+    await asyncio.gather(http.serve(), https.serve(), tel.serve())
 
 
 def main() -> None:
@@ -110,12 +121,17 @@ def main() -> None:
     bar = "=" * 72
     print(bar)
     print(" RTSAM live triage server")
-    print(f"   Dashboard (this PC):  http://localhost:{HTTP_PORT}/dashboard")
+    print(f"   Counselor dashboard:  http://localhost:{HTTP_PORT}/dashboard")
+    public = os.environ.get("RTSAM_TELEPHONY_PUBLIC_URL")
+    print(f"   Telephony ingress:    http://127.0.0.1:{TELEPHONY_PORT}  (expose with: cloudflared tunnel --url http://localhost:{TELEPHONY_PORT})")
+    if public:
+        print(f"   Twilio voice webhook: {public.rstrip('/')}/telephony/twilio/voice   (POST)")
+    else:
+        print("   ! RTSAM_TELEPHONY_PUBLIC_URL not set - real phone calls cannot reach this server yet (see TELEPHONY_SETUP.md)")
+    if os.environ.get("RTSAM_HELPLINE_NUMBER"):
+        print(f"   Helpline number:      {os.environ['RTSAM_HELPLINE_NUMBER']}")
     for ip in ips:
-        print(f"   Phone page (LAN):     https://{ip}:{HTTPS_PORT}/phone   <- or scan the QR on the dashboard")
-    if not ips:
-        print("   ! No LAN IP detected - connect this PC to the same Wi-Fi/hotspot as the phone.")
-    print("   Phone & PC must be on the same Wi-Fi. Accept the certificate warning once on the phone.")
+        print(f"   Browser test device:  https://{ip}:{HTTPS_PORT}/phone  (optional, same Wi-Fi)")
     print(bar, flush=True)
     try:
         asyncio.run(serve())

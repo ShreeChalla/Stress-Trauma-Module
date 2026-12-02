@@ -27,6 +27,7 @@ from pydantic import BaseModel
 
 import audit_log
 import live_session
+import telephony
 from audio_features import load_audio_array
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -34,7 +35,7 @@ logger = logging.getLogger("rtsam")
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-DEFAULT_CALL_ID = "live-call-01"
+DEFAULT_CALL_ID = "browser-test"
 HTTPS_PORT = int(os.environ.get("RTSAM_HTTPS_PORT", "8443"))
 HTTP_PORT = int(os.environ.get("RTSAM_HTTP_PORT", "8000"))
 
@@ -59,6 +60,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+# Telephony routes are also served on their own public port by run_server.py.
+app.include_router(telephony.router)
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +118,8 @@ def connect_info(request: Request, call_id: str = DEFAULT_CALL_ID):
     urls += [f"https://{ip}:{HTTPS_PORT}/phone?call_id={call_id}" for ip in ips]
     return {
         "call_id": call_id,
+        "helpline_number": os.environ.get("RTSAM_HELPLINE_NUMBER"),
+        "telephony_configured": bool(os.environ.get("RTSAM_TELEPHONY_PUBLIC_URL")),
         "phone_urls": urls,
         "lan_ips": ips,
         "https_port": HTTPS_PORT,
@@ -142,9 +147,11 @@ async def phone_audio(
             call_id, "Compliance",
             "DPDP Act 2023: Caller withheld AI consent on device. No audio ingested; routed to unassisted human queue.",
         )
+        session.set_call_meta(consent="withheld")
         notice = _dpdp_notice()
         await ws.send_json(notice)
         await session.broadcast(notice)
+        await live_session.notify_lobby()
         await ws.close(code=1000, reason="Routed to unassisted queue per DPDP consent preference")
         return
 
@@ -162,6 +169,7 @@ async def phone_audio(
                     continue
                 if data.get("type") == "hello":
                     info.update({k: v for k, v in data.items() if k in {"device", "sample_rate", "user_agent"}})
+                    info.update(_device_labels(data))
                     if int(info.get("sample_rate") or 16000) != live_session.SAMPLE_RATE:
                         await ws.send_json({"type": "error", "message": "Audio must be 16 kHz PCM16 mono"})
                         await ws.close(code=1003)
@@ -182,20 +190,45 @@ async def phone_audio(
         await session.detach_phone(ws)
 
 
+def _device_labels(data: dict) -> dict:
+    """Optional display labels from a bridge (e.g. the Phone Link bridge). Length-capped,
+    and a phone number is masked here too, so a full number never reaches the dashboard."""
+    labels = {}
+    for key in ("channel", "caller"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            value = value.strip()[:60]
+            if key == "caller" and sum(c.isdigit() for c in value) >= 5:
+                value = telephony.mask_number(value)
+            labels[key] = value
+    return labels
+
+
 def _dpdp_notice() -> dict:
-    return {
-        "type": "consent_withheld",
-        "status": "UNASSISTED_QUEUE_ROUTED",
-        "compliance": "DPDP_ACT_2023_EXCLUSION",
-        "message": "AI biometric and transcription processing decoupled per user preference.",
-        "system_actions": {
-            "supervisor_barge_in": True,
-            "atss_timer_active": False,
-            "atss_seconds_remaining": 0,
-            "witness_protection_prefilled": False,
-            "police_112_dispatch_ready": False,
-        },
-    }
+    return {"type": "consent_withheld", **live_session.dpdp_notice()}
+
+
+# ---------------------------------------------------------------------------
+# Call queue for the counselor: every incoming phone call appears automatically
+# ---------------------------------------------------------------------------
+@app.get("/api/calls")
+def list_calls():
+    return {"calls": live_session.calls_summary()}
+
+
+@app.websocket("/ws/calls")
+async def calls_lobby(ws: WebSocket):
+    await ws.accept()
+    await live_session.add_lobby(ws)
+    try:
+        while True:
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        live_session.remove_lobby(ws)
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +308,7 @@ async def analyze_audio(call_id: str, file: UploadFile = File(...)):
 
     session = live_session.get_session(call_id)
     session.last = payload
+    session.history.append(payload)
     audit_log.append_entry(
         call_id, "AI", f"Recording analyzed: '{file.filename}' (SVI {payload['svi']} - {category})"
     )

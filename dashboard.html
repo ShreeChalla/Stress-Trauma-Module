@@ -31,7 +31,8 @@
     // Same-origin API so the dashboard works from any host/port (localhost, LAN IP, HTTPS).
     const API = window.location.origin;
     const WS_BASE = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host;
-    const CALL_ID = new URLSearchParams(window.location.search).get("call_id") || "live-call-01";
+    const URL_CALL_ID = new URLSearchParams(window.location.search).get("call_id");
+    const BROWSER_TEST_CALL = "browser-test";
 
     // Thresholds mirror svi_engine.get_category (81 / 51 / 26).
     function bandFor(svi) {
@@ -228,7 +229,7 @@
     }
 
     // --- Audio Upload Block Component ---
-    function AudioUploadBlock({ onAnalyzeComplete }) {
+    function AudioUploadBlock({ onAnalyzeComplete, callId }) {
       const [selectedFile, setSelectedFile] = useState(null);
       const [audioUrl, setAudioUrl] = useState(null);
       const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -253,7 +254,7 @@
           const formData = new FormData();
           formData.append("file", selectedFile);
 
-          const res = await fetch(`${API}/calls/${CALL_ID}/analyze-audio`, {
+          const res = await fetch(`${API}/calls/${encodeURIComponent(callId)}/analyze-audio`, {
             method: "POST",
             body: formData,
           });
@@ -309,7 +310,7 @@
 
             <button
               onClick={handleAnalyze}
-              disabled={!selectedFile || isAnalyzing}
+              disabled={!selectedFile || isAnalyzing || !callId}
               className={`w-full sm:w-auto px-5 py-2 text-xs font-bold rounded uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
                 !selectedFile || isAnalyzing
                   ? "bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700"
@@ -385,6 +386,7 @@
     }
 
     function PhoneLinkPanel({ session, level, connected }) {
+      const CALL_ID = BROWSER_TEST_CALL;
       const [info, setInfo] = useState(null);
       const [selected, setSelected] = useState(0);
       const [localMic, setLocalMic] = useState(null);
@@ -415,12 +417,11 @@
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
               <span className="text-sm">📱</span>
-              <span className="text-xs font-bold text-slate-200">Live Audio Source — Connect Phone</span>
+              <span className="text-xs font-bold text-slate-200">Test input — browser device (no phone line needed)</span>
             </div>
-            <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${connected ? "text-emerald-400 border-emerald-500/40" : "text-red-400 border-red-500/40"}`}>
-              {connected ? "SERVER LINK OK" : "SERVER OFFLINE"}
-            </span>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded border text-slate-400 border-slate-700">call {CALL_ID}</span>
           </div>
+          <div className="text-[11px] text-slate-500 mb-3">Real callers simply dial the helpline number. This panel is only for demos/testing without a phone line: stream a smartphone's microphone over Wi-Fi, or this PC's microphone.</div>
           <div className="flex flex-col md:flex-row gap-4 items-start">
             <QRCodeBox text={url} />
             <div className="flex-1 min-w-0 space-y-2.5 text-xs">
@@ -467,9 +468,78 @@
       );
     }
 
+    const STATE_STYLE = {
+      live: ["LIVE", "text-emerald-300 border-emerald-500/50 bg-emerald-500/10"],
+      connecting: ["CONNECTING", "text-cyan-300 border-cyan-500/50 bg-cyan-500/10"],
+      ringing: ["CONSENT IVR", "text-amber-300 border-amber-500/50 bg-amber-500/10"],
+      unassisted: ["NO AI (DPDP)", "text-fuchsia-300 border-fuchsia-500/50 bg-fuchsia-500/10"],
+      ended: ["ENDED", "text-slate-400 border-slate-700 bg-slate-800/40"],
+    };
+
+    function fmtDuration(c) {
+      const start = c.started_at || c.created_at;
+      const end = c.ended_at || Date.now() / 1000;
+      const sec = Math.max(0, Math.floor(end - start));
+      return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+    }
+
+    // --- Incoming call queue: phone calls appear here on their own ---
+    function CallQueue({ calls, selectedId, onSelect, follow, setFollow, helpline }) {
+      const [, force] = useState(0);
+      useEffect(() => { const id = setInterval(() => force((x) => x + 1), 1000); return () => clearInterval(id); }, []);
+      const liveCount = calls.filter((c) => ["live", "connecting", "ringing"].includes(c.state)).length;
+      return (
+        <div className="border border-cyan-500/30 bg-slate-900/60 rounded-lg overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-800 bg-slate-900">
+            <div className="flex items-center gap-2">
+              <span className="text-sm">☎️</span>
+              <span className="text-xs font-bold text-slate-200">Incoming Calls</span>
+              <span className="text-[10px] font-mono text-slate-500">{liveCount} active · {calls.length} today</span>
+            </div>
+            <div className="flex items-center gap-3 text-[11px]">
+              {helpline && <span className="font-mono text-cyan-300">Helpline: {helpline}</span>}
+              <label className="flex items-center gap-1.5 text-slate-400 cursor-pointer">
+                <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} className="accent-cyan-500" />
+                Auto-open new calls
+              </label>
+            </div>
+          </div>
+          {calls.length === 0 ? (
+            <div className="px-4 py-5 text-xs text-slate-500 text-center">
+              Waiting for callers{helpline ? <> — calls to <span className="font-mono text-cyan-300">{helpline}</span> appear here automatically</> : " — calls to the helpline number appear here automatically"}.
+            </div>
+          ) : (
+            <div className="flex gap-2 p-3 overflow-x-auto">
+              {calls.map((c) => {
+                const [label, cls] = STATE_STYLE[c.state] || STATE_STYLE.ended;
+                const b = typeof c.svi === "number" ? bandFor(c.svi) : null;
+                const sel = c.call_id === selectedId;
+                return (
+                  <button key={c.call_id} onClick={() => onSelect(c.call_id)}
+                    className={`text-left shrink-0 w-[230px] rounded border px-3 py-2 transition-all ${sel ? "border-cyan-400 bg-cyan-950/40 ring-1 ring-cyan-500/40" : "border-slate-800 bg-slate-950/40 hover:border-slate-600"}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-200 font-mono truncate">{c.caller}</span>
+                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${cls} ${c.state === "live" ? "animate-pulse" : ""}`}>{label}</span>
+                    </div>
+                    <div className="flex items-center justify-between mt-1 text-[10px] text-slate-500 font-mono">
+                      <span>{c.channel}</span><span>{fmtDuration(c)}</span>
+                    </div>
+                    <div className="flex items-center justify-between mt-1.5">
+                      <span className={`text-[11px] font-bold ${b ? b.text : "text-slate-500"}`}>{b ? `SVI ${c.svi} · ${b.name}` : "No analysis yet"}</span>
+                    </div>
+                    {c.primary_trigger && <div className="text-[10px] text-slate-400 truncate mt-0.5">{c.primary_trigger}</div>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     const TABS = [
       { id: "overview", label: "Overview", icon: "📊" },
-      { id: "upload", label: "Audio Ingestion", icon: "🎙️" },
+      { id: "upload", label: "Recordings & Test Input", icon: "🎙️" },
       { id: "transcript", label: "Transcript", icon: "💬" },
       { id: "diagnostics", label: "Diagnostics", icon: "📈" },
       { id: "guidance", label: "Guidance", icon: "🛡️" },
@@ -483,8 +553,21 @@
       return null;
     }
 
+    const EMPTY_CURRENT = {
+      svi: 10, jitter: 0, shimmer: 0, hnr: 0, f0: 0, wpm: 0, p_suicide: 0, p_panic: 0,
+      primary_trigger: "Awaiting caller audio", category: "LOW_RISK", flags: {}, windowId: null,
+    };
+
     function App() {
       const [activeTab, setActiveTab] = useState("overview");
+      const [callId, setCallId] = useState(URL_CALL_ID);
+      const [calls, setCalls] = useState([]);
+      const [follow, setFollow] = useState(!URL_CALL_ID);
+      const [helpline, setHelpline] = useState(null);
+      const callIdRef = useRef(callId);
+      const followRef = useRef(follow);
+      useEffect(() => { callIdRef.current = callId; }, [callId]);
+      useEffect(() => { followRef.current = follow; }, [follow]);
       const [lines, setLines] = useState([]);
       const [auditEntries, setAuditEntries] = useState([]);
       const [chainValid, setChainValid] = useState(true);
@@ -493,16 +576,14 @@
       const [level, setLevel] = useState(0);
       const [health, setHealth] = useState(null);
       const [consentNotice, setConsentNotice] = useState(null);
-      const [current, setCurrent] = useState({
-        svi: 10, jitter: 0, shimmer: 0, hnr: 0, f0: 0, wpm: 0, p_suicide: 0, p_panic: 0,
-        primary_trigger: "Awaiting live audio", category: "LOW_RISK", flags: {}, windowId: null,
-      });
+      const [current, setCurrent] = useState(EMPTY_CURRENT);
       const [isDispatched, setIsDispatched] = useState(false);
       const elapsed = useElapsed(session && session.phone_connected ? session.started_at : null);
       const scrollRef = useRef(null);
 
       const fetchAudit = () => {
-        fetch(`${API}/calls/${CALL_ID}/audit`)
+        if (!callIdRef.current) return;
+        fetch(`${API}/calls/${encodeURIComponent(callIdRef.current)}/audit`)
           .then((res) => res.json())
           .then((data) => {
             if (data.entries) setAuditEntries(data.entries);
@@ -546,11 +627,41 @@
         }
       };
 
-      // Live telemetry websocket with auto-reconnect.
+      // Call queue (lobby): incoming phone calls are pushed here and auto-opened.
       useEffect(() => {
         let ws, retry = 0, closed = false, timer;
+        const pick = (list) => {
+          if (!followRef.current) return;
+          const cur = list.find((c) => c.call_id === callIdRef.current);
+          const active = (c) => ["live", "connecting", "ringing"].includes(c.state);
+          if (cur && active(cur)) return; // don't yank the counselor off an active call
+          const next = list.find((c) => c.state === "live") || list.find(active);
+          if (next && next.call_id !== callIdRef.current) setCallId(next.call_id);
+          else if (!callIdRef.current && list.length) setCallId(list[0].call_id);
+        };
         const connect = () => {
-          ws = new WebSocket(`${WS_BASE}/ws/live-call?call_id=${encodeURIComponent(CALL_ID)}&consent=true`);
+          ws = new WebSocket(`${WS_BASE}/ws/calls`);
+          ws.onopen = () => { retry = 0; };
+          ws.onmessage = (e) => {
+            try { const d = JSON.parse(e.data); if (d.type === "calls") { setCalls(d.calls); pick(d.calls); } } catch (_) {}
+          };
+          ws.onclose = () => { if (closed) return; retry = Math.min(retry + 1, 6); timer = setTimeout(connect, 600 * retry); };
+        };
+        connect();
+        fetch(`${API}/api/connect-info`).then((r) => r.json()).then((d) => setHelpline(d.helpline_number)).catch(() => {});
+        return () => { closed = true; clearTimeout(timer); ws && ws.close(); };
+      }, []);
+
+      // Live telemetry websocket for the selected call, with auto-reconnect.
+      useEffect(() => {
+        setLines([]); setCurrent(EMPTY_CURRENT); setSession(null); setLevel(0);
+        setIsDispatched(false); setConsentNotice(null); setAuditEntries([]); setChainValid(true);
+        fetch(`${API}/health`).then((r) => r.json()).then(setHealth).catch(() => {});
+        const healthInterval = setInterval(() => fetch(`${API}/health`).then((r) => r.json()).then(setHealth).catch(() => {}), 10000);
+        if (!callId) { setConnected(true); return () => clearInterval(healthInterval); }
+        let ws, retry = 0, closed = false, timer;
+        const connect = () => {
+          ws = new WebSocket(`${WS_BASE}/ws/live-call?call_id=${encodeURIComponent(callId)}&consent=true`);
           ws.onopen = () => { retry = 0; setConnected(true); };
           ws.onmessage = (event) => {
             let data;
@@ -574,10 +685,8 @@
         };
         connect();
 
-        fetch(`${API}/health`).then((r) => r.json()).then(setHealth).catch(() => {});
         fetchAudit();
         const auditInterval = setInterval(fetchAudit, 4000);
-        const healthInterval = setInterval(() => fetch(`${API}/health`).then((r) => r.json()).then(setHealth).catch(() => {}), 10000);
 
         return () => {
           closed = true;
@@ -586,7 +695,7 @@
           clearInterval(auditInterval);
           clearInterval(healthInterval);
         };
-      }, []);
+      }, [callId]);
 
       useEffect(() => {
         if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -600,7 +709,7 @@
 
       const handleDispatch = async () => {
         try {
-          const res = await fetch(`${API}/calls/${CALL_ID}/dispatch/police`, {
+          const res = await fetch(`${API}/calls/${encodeURIComponent(callId)}/dispatch/police`, {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-Supervisor-Token": "demo-supervisor-token" },
             body: JSON.stringify({ coordinates: "12.9716° N, 77.5946° E" }),
@@ -629,7 +738,7 @@
             <div className="flex items-center gap-3">
               <span className={`w-2.5 h-2.5 rounded-full ${session && session.phone_connected ? "bg-emerald-400 animate-ping" : "bg-slate-600"}`}></span>
               <span className="text-sm font-bold text-cyan-400 tracking-tight">RTSAM Live Counselor Triage</span>
-              <span className="text-xs text-slate-500 font-mono bg-slate-800 px-2 py-0.5 rounded">Call {CALL_ID}</span>
+              <span className="text-xs text-slate-300 font-mono bg-slate-800 px-2 py-0.5 rounded">{session ? `${session.caller} · ${session.channel}` : (callId ? callId : "No call selected")}</span>
               <span className="text-xs text-slate-400 font-mono">{elapsed} live</span>
             </div>
             <div className="flex flex-wrap items-center gap-5 text-xs text-slate-400">
@@ -673,7 +782,9 @@
               </div>
             )}
 
-            {activeTab === "overview" && <PhoneLinkPanel session={session} level={level} connected={connected} />}
+            {activeTab === "overview" && (
+              <CallQueue calls={calls} selectedId={callId} onSelect={(id) => { setCallId(id); }} follow={follow} setFollow={setFollow} helpline={helpline} />
+            )}
 
             {activeTab === "overview" && (
               <div className="grid grid-cols-1 lg:grid-cols-[1.1fr_1fr_1fr] gap-6 flex-1">
@@ -686,7 +797,7 @@
                   <div ref={scrollRef} className="flex-1 overflow-y-auto p-2">
                     {lines.length === 0 && (
                       <div className="p-4 text-center text-xs text-slate-500">
-                        {session && session.phone_connected ? "Listening… speech will appear here every ~3 seconds." : "Connect a phone above to start live transcription."}
+                        {session && session.phone_connected ? "Listening… speech will appear here every ~3 seconds." : (callId ? "Waiting for caller audio (consent IVR in progress or call ended)." : "No active call — incoming calls appear in the queue above.")}
                       </div>
                     )}
                     {lines.map((l, i) => (
@@ -746,8 +857,9 @@
                   <p className="text-xs text-slate-400 mb-6">
                     Upload pre-recorded audio evidence or phone call recordings (.wav, .mp3, .m4a, .flac, .webm). The backend extracts vocal biomarkers with openSMILE, transcribes with faster-whisper, runs the trauma text classifier, and recalculates the Stress Vulnerability Index for this call.
                   </p>
-                  <AudioUploadBlock onAnalyzeComplete={handleAudioAnalyzeComplete} />
+                  <AudioUploadBlock onAnalyzeComplete={handleAudioAnalyzeComplete} callId={callId || "recordings"} />
                 </div>
+                <PhoneLinkPanel session={calls.find((c) => c.call_id === BROWSER_TEST_CALL) ? { phone_connected: calls.find((c) => c.call_id === BROWSER_TEST_CALL).state === "live", phone_info: { device: calls.find((c) => c.call_id === BROWSER_TEST_CALL).caller }, models_ready: health ? health.models_ready : true } : null} level={callId === BROWSER_TEST_CALL ? level : 0} connected={connected} />
               </div>
             )}
 

@@ -1,8 +1,10 @@
-# RTSAM Backend: Live Phone Audio and Multimodal Helpline Triage
+# RTSAM Backend: Live Phone Call Triage
 
-A FastAPI backend and counselor dashboard for crisis-helpline triage. It works on **live audio streamed from a phone**:
+A FastAPI backend and counselor dashboard for crisis-helpline triage. It works on **live phone calls**:
 
-- **Live phone link**: the phone opens a web page (scan a QR code on the dashboard), the caller gives consent, and the phone's microphone streams to the server over a secure WebSocket. There is no app to install.
+- **Your own phone, no account (Phone Link bridge)**: answer a normal call on the PC through Windows Phone Link, and `pc_call_bridge.py` streams the caller's voice to the dashboard.
+- **Dial-in helpline number**: a caller dials an ordinary phone number from any phone (no app, web page or QR code). Twilio or Exotel answers, plays a consent prompt ("press 1"), and streams the call audio to the server. The call **appears on the counselor dashboard by itself**. Optionally, the call is also bridged to a counselor's phone so a human talks to the caller while the AI listens. Setup: **[TELEPHONY_SETUP.md](TELEPHONY_SETUP.md)**.
+- **Counselor-only dashboard**: shows the incoming call queue, live transcript, SVI, voice biomarkers, guidance and the dispatch gate. Callers never see any of it.
 - **Real-time ASR**: `faster-whisper` (CUDA float16, or CPU int8 as a fallback). It uses Silero VAD and a dead-air gate so silence doesn't produce hallucinated text.
 - **Acoustic paralinguistics**: openSMILE eGeMAPSv02 gives F0 (in Hz), jitter, shimmer and HNR for every 3-second window.
 - **Sigmoid late-fusion SVI**: deterministic hard overrides (δ_critical = 0.50) for weapons and violence, suicidal ideation, or P(panic) > 0.80. A model-only P(suicide) score needs corroborating language before it can force CRITICAL.
@@ -30,44 +32,60 @@ The first start downloads the Whisper model (`base` on CPU, `small` on GPU) and 
 python run_server.py
 ```
 
-This starts one process with two listeners that share the same live state:
+This starts one process with three listeners that share the same live call state:
 
-| URL | Who uses it |
-|---|---|
-| `http://localhost:8000/dashboard` | Counselor dashboard on this PC |
-| `https://<PC-LAN-IP>:8443/phone?call_id=live-call-01` | The phone (shown as a QR code on the dashboard) |
+| URL | Who uses it | Exposure |
+|---|---|---|
+| `http://localhost:8000/dashboard` | Counselor dashboard | private (this PC / LAN) |
+| `http://127.0.0.1:8001/telephony/*` | Twilio / Exotel webhooks and call audio | **the only port you tunnel to the internet** |
+| `https://<PC-LAN-IP>:8443/phone` | Optional browser test device | same Wi-Fi only |
 
-On first run, a self-signed certificate for this PC's LAN IP is generated in `certs/`. HTTPS is required because mobile browsers only allow microphone access on secure pages.
+## 3. Receive phone calls
 
-## 3. Connect the phone
+Follow **[TELEPHONY_SETUP.md](TELEPHONY_SETUP.md)**: get a number, run `cloudflared tunnel --url http://localhost:8001`, and set the webhook. From then on, anyone who dials the number appears on the dashboard automatically.
 
-1. Put the phone and the PC on the **same Wi-Fi** (or connect the PC to the phone's hotspot).
-2. Open the dashboard and **scan the QR code** with the phone camera.
-3. The phone shows a certificate warning once. Tap **Advanced → Proceed** (Chrome) or **Show Details → visit this website** (Safari).
-4. Tick the consent box and tap **Start live audio**. The dashboard shows "Streaming from Android phone / iPhone", a live level meter, and then a transcript and SVI every ~3 seconds.
-
-No phone? Use **"Use this PC's microphone"** on the dashboard, or replay a recording:
+**No provider account? Use your own phone with the Phone Link bridge.** Pair your phone with this PC in Windows Phone Link, answer an incoming call on the PC, and run:
 
 ```powershell
-python demo_client.py path\to\recording.m4a
+python pc_call_bridge.py
 ```
+
+The caller's voice (played on the PC speakers) is captured and the call appears on the dashboard automatically. Setup is in [TELEPHONY_SETUP.md, Option 0](TELEPHONY_SETUP.md#option-0-phone-link-bridge-no-account-no-cost).
+
+**No phone number yet?** Simulate an incoming call. It uses exactly the same protocol as Twilio:
+
+```powershell
+python simulate_call.py path\to\caller.wav
+python simulate_call.py --decline
+```
+
+The first command is a caller who presses 1. The second is a caller who presses 2, which means no AI (DPDP).
+
+**Test inputs (Recordings & Test Input tab):** stream a smartphone's microphone over Wi-Fi (QR code, browser page; accept the self-signed certificate once), use this PC's microphone, or upload a recording.
 
 ### Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| Phone can't open the page | Allow Python through Windows Firewall on **private** networks. Run PowerShell as Administrator: `netsh advfirewall firewall add rule name="RTSAM 8443" dir=in action=allow protocol=TCP localport=8443` |
+| Calls don't appear | Check that the Twilio webhook URL matches the current tunnel URL plus `/telephony/twilio/voice`, and that `RTSAM_TELEPHONY_PUBLIC_URL` is set to the same tunnel URL |
+| Twilio webhook gets 403 | `TWILIO_AUTH_TOKEN` is wrong, or `RTSAM_TELEPHONY_PUBLIC_URL` differs from the URL configured in Twilio |
+| Test phone can't open the page | Allow Python through Windows Firewall on **private** networks. Run PowerShell as Administrator: `netsh advfirewall firewall add rule name="RTSAM 8443" dir=in action=allow protocol=TCP localport=8443` |
 | "Microphone needs a secure page" | Use the `https://…:8443` address, not `http://…:8000` |
 | Phone on mobile data or another network | Run a tunnel (e.g. `cloudflared tunnel --url http://localhost:8000`) and start with `$env:RTSAM_PUBLIC_URL="https://<tunnel-url>"`. The QR code then uses the tunnel URL |
 | `OMP: Error #15 … libiomp5md.dll` in your own scripts | Anaconda MKL clash. Set `$env:KMP_DUPLICATE_LIB_OK="TRUE"` for that script (the server itself is not affected) |
 | Analysis lags on a slow CPU | `$env:RTSAM_WHISPER_MODEL="tiny"`. If inference falls behind, the oldest windows are dropped so latency stays bounded |
 
-Environment variables: `RTSAM_HTTP_PORT` (8000), `RTSAM_HTTPS_PORT` (8443), `RTSAM_HOST` (0.0.0.0), `RTSAM_WHISPER_MODEL`, `RTSAM_PUBLIC_URL`, `RTSAM_SUPERVISOR_TOKEN`.
+Environment variables:
+- **Telephony:** `RTSAM_TELEPHONY_PUBLIC_URL`, `TWILIO_AUTH_TOKEN`, `RTSAM_HELPLINE_NUMBER`, `RTSAM_COUNSELOR_NUMBER`, `RTSAM_EXOTEL_TOKEN`, `RTSAM_TELEPHONY_PORT` (8001), `RTSAM_TTS_VOICE`, `RTSAM_TTS_LANGUAGE`
+- **Server and models:** `RTSAM_HTTP_PORT` (8000), `RTSAM_HTTPS_PORT` (8443), `RTSAM_HOST`, `RTSAM_WHISPER_MODEL`, `RTSAM_PUBLIC_URL`, `RTSAM_SUPERVISOR_TOKEN`
 
 ---
 
 ## 4. Architecture
 
+Phone calls: caller → Twilio/Exotel → `/telephony/*/stream` (8 kHz μ-law/PCM → stateful 2× upsampler → 16 kHz) → the same `CallSession` pipeline as below. The dashboard subscribes to `/ws/calls` (call queue) and `/ws/live-call?call_id=…` (the open call).
+
+Browser test device:
 ```
  Phone browser (/phone)                       Counselor dashboard (/dashboard)
   getUserMedia → AudioWorklet                   ▲  session status, mic level,
@@ -123,7 +141,7 @@ Environment variables: `RTSAM_HTTP_PORT` (8000), `RTSAM_HTTPS_PORT` (8443), `RTS
 python -m pytest -v
 ```
 
-23 tests cover:
+42 tests (`test_pipeline.py`, `test_api.py`, `test_telephony.py`, `test_bridge.py`) cover:
 - SVI fusion maths and the hard overrides
 - EMA smoothing and the acoustic score bounds
 - 3 s / 0.5 s window slicing
@@ -136,5 +154,7 @@ python -m pytest -v
 - pitch reported in Hz
 - the suicide-model corroboration gate
 - overlap de-duplication
+- telephony: the consent IVR in TwiML, Twilio signature checks, stream-token rejection, μ-law and upsampling accuracy, a dial-in call auto-appearing on the dashboard, Exotel streams, and no phantom calls
+- Phone Link bridge: continuous resampling (48/44.1/16 kHz), anti-aliasing, silence padding, caller masking, and the bridged call appearing in the call queue
 
 See [`ERRORS_AND_FIXES.md`](ERRORS_AND_FIXES.md) for the full error audit of this release.

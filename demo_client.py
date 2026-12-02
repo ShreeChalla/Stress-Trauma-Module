@@ -78,7 +78,7 @@ async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("audio", nargs="?", help="audio file to stream (default: synthetic tone)")
     ap.add_argument("--server", default="ws://127.0.0.1:8000")
-    ap.add_argument("--call-id", default="live-call-01")
+    ap.add_argument("--call-id", default="browser-test")
     ap.add_argument("--seconds", type=float, default=12.0, help="length of synthetic audio")
     ap.add_argument("--fast", action="store_true", help="send faster than real time")
     args = ap.parse_args()

@@ -28,6 +28,9 @@ websockets>=12.0
 python-multipart>=0.0.9
 cryptography>=42.0.0
 
+# Phone Link call bridge (pc_call_bridge.py): captures PC speaker output (WASAPI loopback)
+PyAudioWPatch>=0.2.12; sys_platform == "win32"
+
 # Tests
 pytest>=8.0.0
 httpx>=0.27.0
