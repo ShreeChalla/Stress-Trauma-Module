@@ -1,0 +1,12 @@
+[
+  "pitch_f0_mean",
+  "f0_var",
+  "jitter",
+  "shimmer_db",
+  "hnr_db",
+  "speech_rate_wpm",
+  "acoustic_score",
+  "spectral_centroid",
+  "rms_energy",
+  "zero_crossing_rate"
+]
