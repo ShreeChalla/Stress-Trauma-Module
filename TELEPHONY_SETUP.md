@@ -143,6 +143,6 @@ python simulate_call.py --decline                      # caller presses 2 (no AI
 
 ## What has been verified
 - Simulated Twilio calls, end to end. The call appears and opens on its own, the transcript is live, distress and violence go CRITICAL, a caller who declines gets NO AI, and concurrent calls work.
-- 42 automated tests, including signature validation, stream-token rejection, Exotel framing and the Phone Link bridge (resampling, silence padding, caller masking, call-queue entry).
+- 67 automated tests, including the webhook being absent from the LAN port, malformed-frame handling, signature validation, stream-token rejection, Exotel framing and the Phone Link bridge (resampling, silence padding, caller masking, call-queue entry).
 - **Phone Link bridge, real loopback capture:** a speech clip played through this laptop's speakers was captured by `pc_call_bridge.py` (Realtek, 48 kHz stereo), appeared in the call queue as *Phone call · Phone Link* with a masked caller, and was transcribed correctly (LOW risk, F0 ≈ 180 Hz). A real Bluetooth call through Phone Link wasn't tested: it needs your phone paired.
 - **Not verified:** a call through a live Twilio or Exotel account. It needs your account and number. Follow steps 1–5 above.

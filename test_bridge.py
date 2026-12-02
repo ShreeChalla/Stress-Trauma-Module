@@ -101,3 +101,15 @@ def test_server_masks_a_raw_number_from_any_device(client):
         assert ws.receive_json()["type"] == "ready"
         calls = {c["call_id"]: c for c in client.get("/api/calls").json()["calls"]}
         assert calls[call_id]["caller"] == "+" + "•" * 8 + "5678"
+
+
+def test_declined_bridged_call_keeps_its_labels(client):
+    from urllib.parse import urlencode
+    q = urlencode({"call_id": "pl-test-decline", "consent": "false",
+                   "channel": bridge.CHANNEL, "caller": bridge.mask_caller("+919812345678")})
+    with client.websocket_connect(f"/ws/phone-audio?{q}") as ws:
+        assert ws.receive_json()["type"] == "consent_withheld"
+    calls = {c["call_id"]: c for c in client.get("/api/calls").json()["calls"]}
+    assert calls["pl-test-decline"]["state"] == "unassisted"
+    assert calls["pl-test-decline"]["channel"] == bridge.CHANNEL
+    assert calls["pl-test-decline"]["caller"].endswith("5678")

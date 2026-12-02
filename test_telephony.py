@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 
 os.environ.setdefault("RTSAM_SKIP_WARMUP", "1")
 
@@ -19,12 +20,33 @@ from main import app
 SR8 = 8000
 
 
+class _TwoPorts:
+    """Mirrors run_server.py: /telephony/* only exists on the telephony app (port 8001),
+    everything else on the dashboard app (port 8000). Both share the same call state."""
+
+    def __init__(self, dashboard, tel):
+        self.dashboard, self.tel = dashboard, tel
+
+    def _pick(self, url):
+        path = urlparse(url).path if "://" in url else url
+        return self.tel if path.startswith("/telephony") else self.dashboard
+
+    def get(self, url, **kw):
+        return self._pick(url).get(url, **kw)
+
+    def post(self, url, **kw):
+        return self._pick(url).post(url, **kw)
+
+    def websocket_connect(self, url, **kw):
+        return self._pick(url).websocket_connect(url, **kw)
+
+
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.delenv("TWILIO_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("RTSAM_TELEPHONY_PUBLIC_URL", raising=False)
-    with TestClient(app) as c:
-        yield c
+    with TestClient(app) as dash, TestClient(telephony.telephony_app) as tel:
+        yield _TwoPorts(dash, tel)
 
 
 def _voice8k(seconds: float) -> np.ndarray:

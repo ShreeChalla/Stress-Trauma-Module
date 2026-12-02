@@ -240,7 +240,11 @@ async def stream_call(server: str, call_id: str, caller: str | None, consent: bo
                       device_index: int | None, stop: threading.Event) -> None:
     import websockets
 
-    uri = f"{server}/ws/phone-audio?call_id={call_id}&consent={'true' if consent else 'false'}"
+    from urllib.parse import urlencode
+
+    query = urlencode({"call_id": call_id, "consent": "true" if consent else "false",
+                       "channel": CHANNEL, "caller": mask_caller(caller)})
+    uri = f"{server}/ws/phone-audio?{query}"
     if not consent:
         async with websockets.connect(uri) as ws:
             try:
@@ -251,16 +255,16 @@ async def stream_call(server: str, call_id: str, caller: str | None, consent: bo
         print("No audio was captured. The dashboard shows this call as NO AI (DPDP).")
         return
 
-    cap = LoopbackCapture(device_index)
-    print(f"Capturing: {cap.device['name']} ({cap.rate} Hz, {cap.channels} ch)")
-    resampler = StreamResampler(cap.rate)
-    pacer = RealtimePacer()
-
     async with websockets.connect(uri, max_size=None) as ws:
         await ws.send(json.dumps(hello_message(caller)))
         ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
         if ready.get("type") != "ready":
             raise SystemExit(f"Server refused the stream: {ready}")
+        # Open the audio device only once the server has accepted the call.
+        cap = LoopbackCapture(device_index)
+        print(f"Capturing: {cap.device['name']} ({cap.rate} Hz, {cap.channels} ch)")
+        resampler = StreamResampler(cap.rate)
+        pacer = RealtimePacer()
         print(f"LIVE on the dashboard as call '{call_id}'. Press Enter (or Ctrl+C) when the call ends.\n")
 
         async def read_server():

@@ -31,51 +31,17 @@ DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data")
 COMBINED_DIR = os.path.join(DATA_DIR, "combined")
 CSV_PATH = os.path.join(COMBINED_DIR, "combined_labels.csv")
 
-FEATURE_NAMES = [
-    "pitch_f0_mean",
-    "f0_var",
-    "jitter",
-    "shimmer_db",
-    "hnr_db",
-    "speech_rate_wpm",
-    "acoustic_score",
-    "spectral_centroid",
-    "rms_energy",
-    "zero_crossing_rate",
-]
+from stress_model_inference import FEATURE_NAMES, build_feature_vector
 
 
 def extract_vector(filepath: str) -> np.ndarray:
+    """Same feature vector the live StressMLP inference builds (stress_model_inference.py)."""
     try:
         sig, sr = audio_features.load_audio_array(filepath, target_sr=16000)
         if len(sig) == 0:
             return np.zeros(len(FEATURE_NAMES), dtype=np.float32)
-
-        feat_dict = audio_features.extract_features_array(sig, sr=sr)
-        
-        # Fast DSP descriptors
-        rms = float(np.sqrt(np.mean(sig ** 2))) + 1e-9
-        zcr = float(np.sum(np.abs(np.diff(np.sign(sig)))) / (2 * len(sig)))
-        
-        # Fast spectral centroid via FFT
-        fft_mag = np.abs(np.fft.rfft(sig))
-        freqs = np.fft.rfftfreq(len(sig), d=1.0 / sr)
-        sc = float(np.sum(freqs * fft_mag) / (np.sum(fft_mag) + 1e-9))
-
-        vec = [
-            float(feat_dict.get("pitch_f0_mean", 0.0)),
-            float(feat_dict.get("f0_var", 0.0)),
-            float(feat_dict.get("jitter", 0.0)),
-            float(feat_dict.get("shimmer_db", 0.0)),
-            float(feat_dict.get("hnr_db", 0.0)),
-            float(feat_dict.get("speech_rate_wpm", 0.0)),
-            float(feat_dict.get("acoustic_score", 0.0)),
-            float(sc),
-            float(rms),
-            float(zcr),
-        ]
-        return np.nan_to_num(np.array(vec, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    except Exception as e:
+        return build_feature_vector(sig, sr, audio_features.extract_features_array(sig, sr=sr))
+    except Exception:
         return np.zeros(len(FEATURE_NAMES), dtype=np.float32)
 
 

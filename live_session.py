@@ -20,6 +20,7 @@ import asyncio
 import collections
 import gc
 import logging
+import re
 import threading
 import time
 from typing import Any, Optional
@@ -31,6 +32,7 @@ import audit_log
 import svi_engine
 from asr_engine import AudioBufferManager, RealtimeASREngine, cuda_available
 from audio_features import extract_features_array
+from stress_model_inference import combine_acoustic_score, get_stress_predictor
 
 logger = logging.getLogger("rtsam.live")
 
@@ -63,6 +65,7 @@ def warmup_models() -> None:
         t0 = time.time()
         asr = get_asr_engine()
         clf = svi_engine.get_text_classifier()
+        get_stress_predictor()
         dummy = (0.05 * np.sin(2 * np.pi * 180 * np.arange(SAMPLE_RATE) / SAMPLE_RATE)).astype(np.float32)
         extract_features_array(dummy, SAMPLE_RATE)
         asr.transcribe_window(dummy)
@@ -84,7 +87,16 @@ def model_status() -> dict:
         "whisper_device": asr.device if asr else None,
         "asr_available": bool(asr and asr.model is not None),
         "cuda_available": cuda_available(),
+        "stress_model_loaded": bool(_stress_status().get("loaded")),
+        "stress_model": _stress_status(),
     }
+
+
+def _stress_status() -> dict:
+    try:
+        return get_stress_predictor().status()
+    except Exception as e:  # pragma: no cover - defensive
+        return {"loaded": False, "error": str(e)}
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +141,8 @@ def analyze_audio_window(
 ) -> dict:
     """Runs the full multimodal pipeline on one window and returns the telemetry contract."""
     acoustic = extract_features_array(audio, sr=sr)
+    ml = get_stress_predictor().predict(audio, sr=sr, features=acoustic)
+    a_t = combine_acoustic_score(acoustic["acoustic_score"], ml)
 
     transcript = ""
     if not acoustic.get("is_dead_air", False):
@@ -142,7 +156,7 @@ def analyze_audio_window(
 
     b_t = svi_engine.score_behavior(silence_seconds=silence_seconds, is_freeze=silence_seconds >= 6.0)
     raw_svi, delta_crit, category, trigger = svi_engine.compute_svi(
-        a_t=acoustic["acoustic_score"],
+        a_t=a_t,
         t_t=max(p_suicide, p_panic),
         b_t=b_t,
         p_suicide=p_suicide,
@@ -181,6 +195,7 @@ def analyze_audio_window(
             "acoustic_score": acoustic["acoustic_score"],
             "rms": round(float(np.sqrt(np.mean(audio ** 2))) if len(audio) else 0.0, 4),
         },
+        "ml_telemetry": ml,
         "nlp_telemetry": {
             "transcript": transcript,
             "p_suicide": round(p_suicide, 2),
@@ -189,7 +204,7 @@ def analyze_audio_window(
         "engine_flags": {
             "bpab": acoustic.get("bpab_status", "Background Acoustic Monitored"),
             "asd_nse": "Acoustic-Semantic Dissonance High"
-            if transcript and abs(acoustic["acoustic_score"] - p_panic) > 0.4
+            if transcript and abs(a_t - p_panic) > 0.4
             else "Nominal",
             "slp_akg": "Civil Rights Violation Flagged" if rights_flag else "None",
             "nc_acsm": "Stealth Mode Standby" if (is_critical or acoustic.get("is_whispering")) else "Standard Audio Mode",
@@ -227,6 +242,7 @@ class CallSession:
         # session show up in the call queue - not a dashboard merely viewing an id.
         self.is_call = False
         self.created_at = time.time()
+        self.meta_at = self.created_at  # when the call last changed consent state
         self.ended_at: Optional[float] = None
         self.started_at: Optional[float] = None
         self.window_id = 0
@@ -249,6 +265,8 @@ class CallSession:
         if caller is not None:
             self.caller = caller
         if consent is not None:
+            if consent != self.consent:
+                self.meta_at = time.time()
             self.consent = consent
 
     def summary(self) -> dict:
@@ -258,9 +276,12 @@ class CallSession:
         elif self.consent == "withheld":
             state = "unassisted"
         elif self.consent == "pending" and self.ended_at is None:
-            state = "ringing"
+            # The provider never tells us when a caller hangs up during the consent prompt,
+            # so a call still "ringing" long after the prompt timed out was abandoned.
+            state = "ringing" if time.time() - self.meta_at < RINGING_TIMEOUT_S else "missed"
         elif self.consent == "granted" and self.ended_at is None:
-            state = "connecting"  # consent given, audio stream about to start
+            # Consent given, audio stream about to start; if it never starts, the caller hung up.
+            state = "connecting" if time.time() - self.meta_at < CONNECTING_TIMEOUT_S else "ended"
         else:
             state = "ended"
         return {
@@ -440,6 +461,17 @@ class CallSession:
 
 _SESSIONS: dict[str, CallSession] = {}
 
+# Call ids come from URLs and provider webhooks: keep them short and URL/log safe.
+CALL_ID_PATTERN = r"^[A-Za-z0-9._:\-]{1,100}$"
+_CALL_ID_RE = re.compile(CALL_ID_PATTERN)
+RINGING_TIMEOUT_S = 120.0
+CONNECTING_TIMEOUT_S = 60.0
+IDLE_SESSION_TTL_S = 30 * 60.0
+
+
+def valid_call_id(call_id: str) -> bool:
+    return bool(call_id) and bool(_CALL_ID_RE.match(call_id))
+
 
 def get_session(call_id: str) -> CallSession:
     if call_id not in _SESSIONS:
@@ -459,7 +491,7 @@ _LOBBY: set[WebSocket] = set()
 
 def calls_summary(limit: int = 50) -> list[dict]:
     calls = [s.summary() for s in _SESSIONS.values() if s.is_call]
-    order = {"live": 0, "connecting": 1, "ringing": 2, "unassisted": 3, "ended": 4}
+    order = {"live": 0, "connecting": 1, "ringing": 2, "unassisted": 3, "missed": 4, "ended": 5}
     calls.sort(key=lambda c: (order.get(c["state"], 9), -(c["started_at"] or c["created_at"])))
     return calls[:limit]
 
@@ -497,3 +529,34 @@ def dpdp_notice() -> dict:
             "police_112_dispatch_ready": False,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Housekeeping: time-based call states reach the dashboard; idle sessions are freed
+# ---------------------------------------------------------------------------
+def prune_idle_sessions(now: Optional[float] = None) -> int:
+    """Drop sessions that never became a call (e.g. someone opened a dashboard URL for an
+    arbitrary id) once nobody has looked at them for IDLE_SESSION_TTL_S."""
+    now = now or time.time()
+    stale = [
+        cid for cid, sess in _SESSIONS.items()
+        if not sess.is_call and sess.phone is None and not sess.dashboards
+        and now - sess.created_at > IDLE_SESSION_TTL_S
+    ]
+    for cid in stale:
+        _SESSIONS.pop(cid, None)
+    return len(stale)
+
+
+async def housekeeping_loop(interval: float = 10.0) -> None:
+    last_states: dict[str, str] = {}
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            prune_idle_sessions()
+            states = {c["call_id"]: c["state"] for c in calls_summary()}
+            if states != last_states:
+                last_states = states
+                await notify_lobby()
+        except Exception:  # pragma: no cover - never let housekeeping die
+            logger.exception("Housekeeping failed")

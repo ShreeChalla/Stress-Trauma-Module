@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 # Locally generated self-signed TLS certificate + private key (never commit)
 certs/
+
+# Local virtual environments
+sys_venv/
+venv/

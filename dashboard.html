@@ -266,7 +266,11 @@
           }
 
           const result = await res.json();
-          setUploadStatus(`Audio Analysis Complete! SVI: ${result.svi_metrics?.score || result.svi} (${result.category || result.band})`);
+          const ml = result.ml_telemetry;
+          const mlText = ml && typeof ml.stress_probability === "number"
+            ? ` | Neural net: ${ml.stress_prediction} (${(ml.stress_probability * 100).toFixed(1)}%)`
+            : "";
+          setUploadStatus(`Audio Analysis Complete! SVI: ${result.svi_metrics?.score ?? result.svi} (${result.category || result.band})${mlText}`);
           if (onAnalyzeComplete) {
             onAnalyzeComplete(result, selectedFile.name);
           }
@@ -473,6 +477,7 @@
       connecting: ["CONNECTING", "text-cyan-300 border-cyan-500/50 bg-cyan-500/10"],
       ringing: ["CONSENT IVR", "text-amber-300 border-amber-500/50 bg-amber-500/10"],
       unassisted: ["NO AI (DPDP)", "text-fuchsia-300 border-fuchsia-500/50 bg-fuchsia-500/10"],
+      missed: ["HUNG UP IN IVR", "text-slate-300 border-slate-600 bg-slate-800/60"],
       ended: ["ENDED", "text-slate-400 border-slate-700 bg-slate-800/40"],
     };
 
@@ -555,8 +560,31 @@
 
     const EMPTY_CURRENT = {
       svi: 10, jitter: 0, shimmer: 0, hnr: 0, f0: 0, wpm: 0, p_suicide: 0, p_panic: 0,
-      primary_trigger: "Awaiting caller audio", category: "LOW_RISK", flags: {}, windowId: null,
+      primary_trigger: "Awaiting caller audio", category: "LOW_RISK", flags: {}, windowId: null, ml: null,
     };
+
+    // PyTorch StressMLP (train_cnn.py) acoustic stress classifier, served by stress_model_inference.py
+    function NeuralStressRow({ ml }) {
+      const p = ml && typeof ml.stress_probability === "number" ? ml.stress_probability : null;
+      const label = !ml ? "Awaiting audio" : (ml.stress_prediction || "—");
+      const high = p !== null && p >= 0.5;
+      return (
+        <div className="mt-3 pt-3 border-t border-slate-800/80" data-testid="neural-stress">
+          <div className="flex items-center justify-between text-xs mb-1">
+            <span className="text-slate-400">Neural classifier ({(ml && ml.model_type) || "PyTorch StressMLP"})</span>
+            <span className={`font-mono font-semibold ${p === null ? "text-slate-500" : high ? "text-red-400" : "text-emerald-400"}`}>
+              {label}{p !== null ? ` (${(p * 100).toFixed(1)}%)` : ""}
+            </span>
+          </div>
+          <div className="h-1.5 bg-slate-800 rounded overflow-hidden">
+            <div className={`h-full ${high ? "bg-red-500" : "bg-emerald-500"}`} style={{ width: `${p === null ? 0 : Math.round(p * 100)}%` }} />
+          </div>
+          {ml && ml.model_loaded === false && (
+            <div className="text-[10px] text-slate-500 mt-1">No trained model found: SVI uses the rule-based acoustic score (run train_cnn.py)</div>
+          )}
+        </div>
+      );
+    }
 
     function App() {
       const [activeTab, setActiveTab] = useState("overview");
@@ -611,6 +639,7 @@
           category: sm.category || "LOW_RISK",
           flags,
           windowId: data.window_id,
+          ml: data.ml_telemetry || null,
         });
         if (sm.category !== "CRITICAL_RISK") setIsDispatched(false);
         if (nlp.transcript) {
@@ -739,7 +768,9 @@
               <span className={`w-2.5 h-2.5 rounded-full ${session && session.phone_connected ? "bg-emerald-400 animate-ping" : "bg-slate-600"}`}></span>
               <span className="text-sm font-bold text-cyan-400 tracking-tight">RTSAM Live Counselor Triage</span>
               <span className="text-xs text-slate-300 font-mono bg-slate-800 px-2 py-0.5 rounded">{session ? `${session.caller} · ${session.channel}` : (callId ? callId : "No call selected")}</span>
-              <span className="text-xs text-slate-400 font-mono">{elapsed} live</span>
+              <span className="text-xs text-slate-400 font-mono">
+                {session && session.phone_connected ? `${elapsed} live` : session && session.started_at ? "call ended" : "waiting for audio"}
+              </span>
             </div>
             <div className="flex flex-wrap items-center gap-5 text-xs text-slate-400">
               <div className="flex items-center gap-1.5 text-emerald-400">
@@ -829,6 +860,7 @@
                     <Meter label="Shimmer (sobbing / breathlessness)" value={current.shimmer} max={2.5} unit=" dB" warn={50} />
                     <Meter label="Harmonics-to-noise ratio" value={current.hnr} max={25.0} unit=" dB" warn={200} />
                     <Meter label="F0 Pitch (Hz)" value={current.f0} max={400.0} unit=" Hz" warn={75} />
+                    <NeuralStressRow ml={current.ml} />
                   </div>
                 </div>
 
@@ -892,6 +924,7 @@
                   <Meter label="Speech rate" value={current.wpm} max={320.0} unit=" wpm" warn={65} />
                   <Meter label="P(suicide) — text classifier" value={current.p_suicide} max={1.0} unit="" warn={80} />
                   <Meter label="P(panic) — text classifier" value={current.p_panic} max={1.0} unit="" warn={80} />
+                  <NeuralStressRow ml={current.ml} />
                 </div>
                 <div className="border border-slate-800 bg-slate-900/40 p-6 rounded-lg md:col-span-2">
                   <span className="text-xs font-bold text-slate-300 block mb-3">Engine Flags</span>

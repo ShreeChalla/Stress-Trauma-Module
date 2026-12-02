@@ -7,6 +7,7 @@ A FastAPI backend and counselor dashboard for crisis-helpline triage. It works o
 - **Counselor-only dashboard**: shows the incoming call queue, live transcript, SVI, voice biomarkers, guidance and the dispatch gate. Callers never see any of it.
 - **Real-time ASR**: `faster-whisper` (CUDA float16, or CPU int8 as a fallback). It uses Silero VAD and a dead-air gate so silence doesn't produce hallucinated text.
 - **Acoustic paralinguistics**: openSMILE eGeMAPSv02 gives F0 (in Hz), jitter, shimmer and HNR for every 3-second window.
+- **Neural stress classifier (PyTorch StressMLP)**: trained by `train_cnn.py` on 10 acoustic features, loaded by `stress_model_inference.py`, and blended 50/50 with the rule-based acoustic score. The app runs without it until a model is trained (see [CNN_Training_Documentation.md](CNN_Training_Documentation.md)).
 - **Sigmoid late-fusion SVI**: deterministic hard overrides (δ_critical = 0.50) for weapons and violence, suicidal ideation, or P(panic) > 0.80. A model-only P(suicide) score needs corroborating language before it can force CRITICAL.
 - **DPDP Act 2023 consent gate**: if the caller declines on the phone, no audio is ingested and the dashboard is told to route the call to the unassisted queue.
 - **Ephemeral RAM isolation**: audio lives only in memory and is purged when the device disconnects.
@@ -77,7 +78,7 @@ The first command is a caller who presses 1. The second is a caller who presses 
 
 Environment variables:
 - **Telephony:** `RTSAM_TELEPHONY_PUBLIC_URL`, `TWILIO_AUTH_TOKEN`, `RTSAM_HELPLINE_NUMBER`, `RTSAM_COUNSELOR_NUMBER`, `RTSAM_EXOTEL_TOKEN`, `RTSAM_TELEPHONY_PORT` (8001), `RTSAM_TTS_VOICE`, `RTSAM_TTS_LANGUAGE`
-- **Server and models:** `RTSAM_HTTP_PORT` (8000), `RTSAM_HTTPS_PORT` (8443), `RTSAM_HOST`, `RTSAM_WHISPER_MODEL`, `RTSAM_PUBLIC_URL`, `RTSAM_SUPERVISOR_TOKEN`
+- **Server and models:** `RTSAM_HTTP_PORT` (8000), `RTSAM_HTTPS_PORT` (8443), `RTSAM_HOST`, `RTSAM_WHISPER_MODEL`, `RTSAM_PUBLIC_URL`, `RTSAM_SUPERVISOR_TOKEN`, `RTSAM_STRESS_MODEL_DIR`, `RTSAM_MAX_UPLOAD_MB` (50)
 
 ---
 
@@ -95,7 +96,7 @@ Browser test device:
   CallSession (live_session.py) ── 3 s windows, 0.5 s overlap ──┐
         │  worker thread (event loop never blocks)               │
         ▼                                                        │
-  openSMILE features → faster-whisper ASR → text classifier → SVI fusion + EMA
+  openSMILE features (+ StressMLP) → faster-whisper ASR → text classifier → SVI fusion + EMA
         └──────────────── audit ledger (hash chain) ─────────────┘
 ```
 
@@ -141,7 +142,7 @@ Browser test device:
 python -m pytest -v
 ```
 
-42 tests (`test_pipeline.py`, `test_api.py`, `test_telephony.py`, `test_bridge.py`) cover:
+67 tests (`test_pipeline.py`, `test_api.py`, `test_telephony.py`, `test_bridge.py`, `test_hardening.py`, `test_stress_model.py`) cover:
 - SVI fusion maths and the hard overrides
 - EMA smoothing and the acoustic score bounds
 - 3 s / 0.5 s window slicing
@@ -155,6 +156,8 @@ python -m pytest -v
 - the suicide-model corroboration gate
 - overlap de-duplication
 - telephony: the consent IVR in TwiML, Twilio signature checks, stream-token rejection, μ-law and upsampling accuracy, a dial-in call auto-appearing on the dashboard, Exotel streams, and no phantom calls
+- StressMLP: both model file formats written by `train_cnn.py`, fallback without a model, identical feature vectors for training and live inference
+- hardening: malformed frames, invalid call ids, webhooks absent from the LAN port, abandoned calls expiring, upload size limit, uploads scored independently
 - Phone Link bridge: continuous resampling (48/44.1/16 kHz), anti-aliasing, silence padding, caller masking, and the bridged call appearing in the call queue
 
 See [`ERRORS_AND_FIXES.md`](ERRORS_AND_FIXES.md) for the full error audit of this release.

@@ -1,6 +1,6 @@
 # RTSAM: Error Audit and Fixes
 
-**Date:** 2026-12-01 · **Environment:** Windows 11, Python 3.13 (Anaconda), CPU only (no CUDA GPU)
+**Date:** 2026-12-01 (updated 2026-12-02 after merging `main`) · **Environment:** Windows 11, Python 3.13 (Anaconda), CPU only (no CUDA GPU)
 
 **Method:**
 - ran the original test suite
@@ -65,13 +65,45 @@
 | 36 | PC audio is 44.1 or 48 kHz stereo. Resampling each callback buffer separately would click | Stateful anti-aliased resampler (FIR state and fractional position carried across buffers). Tests check pitch, continuity and alias rejection |
 | 37 | A bridged call would show as "Browser test device" with no caller label | The `hello` frame carries `channel` and `caller`. The number is masked by the bridge **and** again by the server |
 
+## B4. Audit after merging the teammate's `main` (StressMLP) into `live-phone-audio`
+
+The merged app was run end to end and every endpoint was probed, including malformed input. Errors found and fixed:
+
+| # | Where | Error | Fix |
+|---|---|---|---|
+| 38 | `main` branch, `main.py:21` | **Server didn't start**: `ModuleNotFoundError: No module named 'stress_model_inference'` (the module was never committed) | Wrote `stress_model_inference.py`: loads the `train_cnn.py` outputs, falls back cleanly without a model, thread-safe |
+| 39 | `extract_dataset_features.py` vs live server | Training features and live features came from two copies of the code, so they could drift | One shared `build_feature_vector()`. Test proves they're identical |
+| 40 | `CNN_Training_Documentation.md` | Described a ResNet-50/spectrogram model; the code trains a 10-feature MLP. Referred to the deleted `train_models.py` and to a local `file:///c:/miniProj/...` path | Accurate summary added at the top; broken references fixed. Notes that features must be re-extracted (F0 in Hz, jitter ×100 since fix #6/#7) |
+| 41 | `main` branch | A Python virtualenv file (`sys_venv/…/npy_os.h`) was committed | Removed from git; `sys_venv/`, `venv/` and `.venv/` added to `.gitignore` |
+| 42 | merge | `main.py` and `dashboard.html` conflicted (StressMLP UI vs live-call UI) | Ported the StressMLP into the live pipeline (`ml_telemetry` on every window and upload) and the neural-classifier row into the dashboard (Overview and Diagnostics). The old hardcoded "Low Stress 14%" placeholder was replaced with a real "Awaiting audio / Model not trained" state |
+| 43 | `main.py:173` `/ws/phone-audio` | `hello` with `sample_rate:"abc"` crashed the handler (`ValueError`, close 1011) | Validated; the device gets an error message |
+| 44 | `main.py:170` `/ws/phone-audio` | A JSON frame that isn't an object (`[1,2]`) crashed the handler (`AttributeError`) | Ignored |
+| 45 | `telephony.py:257` Twilio stream | Non-JSON text crashed the media stream (`JSONDecodeError`). Bad base64 or field types could too | `_parse_event()` / `_b64()` skip malformed frames. The stream is closed cleanly on `stop` |
+| 46 | `main.py` | **Security**: the Twilio webhook was also mounted on the LAN dashboard ports (8000/8443). Anyone on the Wi-Fi could inject fake calls; one auto-opened on the dashboard during the probe | Telephony routes exist only on the 127.0.0.1:8001 telephony listener |
+| 47 | `telephony.py` | A webhook without `CallSid` created a ghost `tw-unknown` call | 400 for a missing or invalid CallSid (also Exotel `call_sid`) |
+| 48 | `live_session.py` | A caller who hung up during the "press 1" prompt stayed *ringing* forever. A call that consented but never streamed stayed *connecting* | Expire after 120 s / 60 s (new **HUNG UP IN IVR** state). A housekeeping task pushes time-based changes to the dashboard |
+| 49 | all `call_id` inputs | Any string (5,000 characters, spaces) was accepted, and each viewed id created a session that was never freed | Validated `^[A-Za-z0-9._:-]{1,100}$` (422 or rejected handshake). Idle non-call sessions are pruned after 30 min |
+| 50 | `POST /calls/{id}/dispatch/{action}` | Without a JSON body it returned 422 before the supervisor check | Body optional: 401 without a token, 409 unless CRITICAL |
+| 51 | `POST /calls/{id}/analyze-audio` | No size limit (an entire upload is read into RAM) | 50 MB limit (`RTSAM_MAX_UPLOAD_MB`), 413 above it |
+| 52 | `POST /calls/{id}/analyze-audio` | Uploads shared the call's EMA smoother: a calm recording uploaded after a distress one scored **HIGH 75** instead of LOW 13 | Each recording is scored independently |
+| 53 | Phone Link bridge | A call the caller declined showed in the queue as "Browser device / Browser test device" | Channel and masked caller are also sent in the connection URL |
+| 54 | Phone Link bridge | The audio device was opened before connecting, so it was left open when the server was unreachable | The device opens only after the server accepts the call |
+| 55 | `dashboard.html` header | Showed "00:00 live" for a call that had ended | Shows "call ended" or "waiting for audio" unless audio is connected |
+
+Known and accepted (not errors):
+- The browser console warns that the Tailwind CDN and in-browser Babel are for development. That's fine for a prototype; precompile for production.
+- `/docs` (Swagger UI) is available on the LAN dashboard port, but not on the public telephony port.
+- The server checks Hugging Face for model updates at start-up. Cached models are used if offline.
+- No trained StressMLP weights exist on this machine (`../data` is absent), so the neural classifier shows "Model not trained" until your teammate trains it or copies `stress_mlp.pt` + `mlp_model_metadata.json` into `models/`.
+
 ## C. Scripted prototype removed
 - Deleted `call_script.py` (`SCRIPTED_WINDOWS`, `CALL_SCRIPT`) and `rstam_counselor_dashboard.jsx` (a client-side scripted copy).
 - Removed `mode=scripted` and the legacy `/ws/calls/{id}/stream` endpoint that replayed `CALL_SCRIPT`.
 - `demo_client.py` now simulates a phone by streaming a real recording through the live path.
 
 ## D. Verification after fixes
-- `python -m pytest`: **42 passed** (incl. 11 telephony and 9 Phone Link bridge tests)
+- `python -m pytest`: **67 passed** (10 telephony, 10 Phone Link bridge, 17 hardening and 7 StressMLP tests, plus the pipeline and API tests)
+- After the merge: concurrent simulated Twilio calls (distress → CRITICAL *Explicit Suicidal Distress*, violence → CRITICAL *Active Attack*, decline → NO AI), the demo client (calm → LOW), uploads in mp3, m4a, webm and wav, police dispatch on a CRITICAL call (audit chain valid), and the bridge's decline and server-down paths. The dashboard was checked in a browser: every tab renders, the call auto-opens, and there are no console errors
 - Phone Link bridge, real loopback capture: a speech clip played on the laptop speakers was captured, appeared as *Phone call · Phone Link* with a masked caller, and was transcribed ("…I wanted to ask about legal aid. I am doing well today, thank you.", LOW risk)
 - Live end-to-end (TTS speech streamed in real time through `/ws/phone-audio`):
 

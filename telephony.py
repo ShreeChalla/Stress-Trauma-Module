@@ -180,14 +180,47 @@ def call_id_for(provider_prefix: str, call_sid: str) -> str:
     return f"{provider_prefix}-{call_sid}"
 
 
+def _call_id_from_form(form) -> str:
+    """Twilio always sends a CallSid (CA + 32 hex). Without a valid one the request is not
+    a real call: reject it instead of creating a ghost "tw-unknown" entry in the queue."""
+    call_sid = str(form.get("CallSid") or "")
+    call_id = call_id_for("tw", call_sid)
+    if not call_sid or not live_session.valid_call_id(call_id):
+        raise HTTPException(status_code=400, detail="Missing or invalid CallSid")
+    return call_id
+
+
+def _parse_event(text: str) -> Optional[dict]:
+    """Provider media frames are JSON objects; anything else is ignored (never crashes the call)."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        logger.warning("Ignored non-JSON frame on telephony media stream")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def _close_quietly(ws: WebSocket) -> None:
+    try:
+        await ws.close(code=1000)
+    except Exception:
+        pass  # already closed by the provider
+
+
+def _b64(payload) -> bytes:
+    try:
+        return base64.b64decode(payload or "", validate=False)
+    except (ValueError, TypeError):
+        return b""
+
+
 # ---------------------------------------------------------------------------
 # Twilio voice webhooks
 # ---------------------------------------------------------------------------
 @router.post("/telephony/twilio/voice")
 async def twilio_voice(request: Request):
     form = await _verified_form(request)
-    call_sid = form.get("CallSid") or "unknown"
-    call_id = call_id_for("tw", call_sid)
+    call_id = _call_id_from_form(form)
     session = live_session.get_session(call_id)
     session.set_call_meta(channel="PSTN · Twilio", caller=mask_number(form.get("From")), consent="pending")
     audit_log.append_entry(call_id, "System", f"Incoming phone call from {session.caller} (Twilio); consent prompt played")
@@ -205,8 +238,7 @@ async def twilio_voice(request: Request):
 @router.post("/telephony/twilio/consent")
 async def twilio_consent(request: Request):
     form = await _verified_form(request)
-    call_sid = form.get("CallSid") or "unknown"
-    call_id = call_id_for("tw", call_sid)
+    call_id = _call_id_from_form(form)
     session = live_session.get_session(call_id)
     digits = form.get("Digits", "")
 
@@ -254,18 +286,21 @@ async def twilio_stream(ws: WebSocket):
                 if message["type"] == "websocket.disconnect":
                     break
                 continue
-            data = json.loads(message["text"])
+            data = _parse_event(message["text"])
+            if data is None:
+                continue
             event = data.get("event")
             if event == "start":
-                start = data.get("start", {})
-                params = start.get("customParameters", {}) or {}
-                call_id = params.get("call_id", "")
-                if not call_id or not hmac.compare_digest(params.get("token", ""), stream_token(call_id)):
+                start = data.get("start") if isinstance(data.get("start"), dict) else {}
+                params = start.get("customParameters") if isinstance(start.get("customParameters"), dict) else {}
+                call_id = str(params.get("call_id", ""))
+                token = str(params.get("token", ""))
+                if not live_session.valid_call_id(call_id) or not hmac.compare_digest(token, stream_token(call_id)):
                     logger.warning("Rejected Twilio media stream with invalid token")
                     await ws.close(code=1008, reason="invalid stream token")
                     return
-                fmt = start.get("mediaFormat", {})
-                if fmt.get("encoding", "audio/x-mulaw") != "audio/x-mulaw" or int(fmt.get("sampleRate", 8000)) != 8000:
+                fmt = start.get("mediaFormat") if isinstance(start.get("mediaFormat"), dict) else {}
+                if fmt.get("encoding", "audio/x-mulaw") != "audio/x-mulaw" or str(fmt.get("sampleRate", 8000)) != "8000":
                     await ws.close(code=1003, reason="expected 8 kHz mu-law")
                     return
                 session = live_session.get_session(call_id)
@@ -275,10 +310,10 @@ async def twilio_stream(ws: WebSocket):
                     "sample_rate": 8000,
                 })
             elif event == "media" and session is not None:
-                media = data.get("media", {})
+                media = data.get("media") if isinstance(data.get("media"), dict) else {}
                 if media.get("track", "inbound") != "inbound":
                     continue
-                pcm8k = ulaw_decode(base64.b64decode(media.get("payload", ""))).astype(np.float32) / 32768.0
+                pcm8k = ulaw_decode(_b64(media.get("payload"))).astype(np.float32) / 32768.0
                 await session.push_audio(upsampler.process(pcm8k))
             elif event == "stop":
                 break
@@ -287,6 +322,7 @@ async def twilio_stream(ws: WebSocket):
     finally:
         if session is not None:
             await session.detach_phone(ws)
+        await _close_quietly(ws)
 
 
 @router.websocket("/telephony/exotel/stream")
@@ -306,12 +342,17 @@ async def exotel_stream(ws: WebSocket, token: str = ""):
                 break
             if message.get("text") is None:
                 continue
-            data = json.loads(message["text"])
+            data = _parse_event(message["text"])
+            if data is None:
+                continue
             event = data.get("event")
             if event == "start":
-                start = data.get("start", {})
-                call_sid = start.get("call_sid") or data.get("stream_sid") or "unknown"
+                start = data.get("start") if isinstance(data.get("start"), dict) else {}
+                call_sid = str(start.get("call_sid") or data.get("stream_sid") or "")
                 call_id = call_id_for("ex", call_sid)
+                if not call_sid or not live_session.valid_call_id(call_id):
+                    await ws.close(code=1003, reason="missing or invalid call_sid")
+                    return
                 session = live_session.get_session(call_id)
                 # Consent is collected by the Exotel IVR flow before this applet runs.
                 session.set_call_meta(channel="PSTN · Exotel", caller=mask_number(start.get("from")), consent="granted")
@@ -322,7 +363,8 @@ async def exotel_stream(ws: WebSocket, token: str = ""):
                     "sample_rate": 8000,
                 })
             elif event == "media" and session is not None:
-                raw = base64.b64decode(data.get("media", {}).get("payload", ""))
+                media = data.get("media") if isinstance(data.get("media"), dict) else {}
+                raw = _b64(media.get("payload"))
                 if len(raw) % 2:
                     raw = raw[:-1]
                 pcm8k = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
@@ -334,6 +376,7 @@ async def exotel_stream(ws: WebSocket, token: str = ""):
     finally:
         if session is not None:
             await session.detach_phone(ws)
+        await _close_quietly(ws)
 
 
 # ---------------------------------------------------------------------------
